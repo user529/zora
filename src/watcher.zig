@@ -1,20 +1,25 @@
-//! watcher.zig — kernel-native file watcher (inotify / kqueue / poll).
+//! watcher.zig — file watcher on inotify, for Linux and FreeBSD 15+.
 //!
-//! Generic watch primitives (`WatchTarget`, `watchInotify`, `watchKqueue`,
-//! `watchPoll`) fire a caller-supplied callback on file change; tg_schema.zig
-//! reuses them to watch the API schema.  The rules-reload helpers on top
+//! The generic primitive (`WatchTarget`, `watchInotify`) fires caller-supplied
+//! callbacks when a file changes, is replaced, or is removed; tg_schema.zig
+//! reuses it to watch the API schema.  The rules-reload helpers on top
 //! (`reload_version`, `WatcherArgs`, `watcherThread`) bump a global counter so
 //! workers reload rules.lua.
 //!
 //! Public API:
+//!   WatchTarget             — a path plus on_write / on_delete callbacks.
+//!   watchInotify(target)    — watch the file's directory; returns only if
+//!                             setup fails.
+//!                             Reacts to CLOSE_WRITE | MOVED_TO (write) and
+//!                             DELETE | MOVED_FROM (delete).
 //!   reload_version          — global atomic u64, starts at 0.
 //!   WatcherArgs             — arguments for watcherThread.
-//!   watcherThread(args)     — entry point for the dedicated watcher thread.
-//!                             Dispatches to the kernel-native implementation at
-//!                             compile time:
-//!                               Linux   → inotify (CLOSE_WRITE | MOVED_TO)
-//!                               FreeBSD → kqueue  (EVFILT_VNODE)
-//!                               other   → poll    (stat() every 500ms, dev fallback)
+//!   watcherThread(args)     — entry point for the dedicated rules watcher
+//!                             thread.
+//!
+//! The one machine-dependent check is the compile-time gate below the
+//! inotify definitions: it accepts Linux and FreeBSD 15+ and rejects every
+//! other target.
 //!
 //! Workers read reload_version with .acquire; the watcher bumps it with
 //! .release.
@@ -46,16 +51,14 @@ pub const WatcherArgs = struct {
     /// Allocator that owns `rules_path`.
     /// Must remain valid for the lifetime of the watcher thread.
     allocator: std.mem.Allocator,
-    /// Runtime for the poll fallback's sleep and stat (unused on Linux/FreeBSD,
-    /// which use kernel watchers).
-    io: std.Io,
 };
 
 // ---------------------------------------------------------------------------
 // Public: generic watch target — a path plus change callbacks.
 //
-// `on_write` fires on a content change (CLOSE_WRITE / MOVED_TO / vnode write
-// / mtime change). `on_delete`, if set, fires when the file is removed.
+// `on_write` fires on a content change (CLOSE_WRITE / MOVED_TO). `on_delete`,
+// if set, fires when the file is removed or renamed away (DELETE /
+// MOVED_FROM).
 // `context` is passed opaquely to both — the caller casts it back.
 // ---------------------------------------------------------------------------
 
@@ -74,13 +77,10 @@ pub const WatchTarget = struct {
 /// of it.  Never returns under normal operation.  Intended to be run as a
 /// dedicated `std.Thread`.
 pub fn watcherThread(args: WatcherArgs) void {
-    // Reached only if the kernel watcher fails to start or stops on an error.
+    // Runs only if `watchInotify` fails to set up the watch: a read error
+    // after setup aborts the process instead of returning.
     defer args.allocator.free(args.rules_path);
-    switch (builtin.target.os.tag) {
-        .linux   => watcherInotify(args.rules_path, &reload_version),
-        .freebsd => watcherKqueue(args.rules_path, &reload_version),
-        else     => watcherPoll(args.rules_path, &reload_version, args.io, 500, null),
-    }
+    watchInotify(rulesTarget(args.rules_path, &reload_version));
 }
 
 // ---------------------------------------------------------------------------
@@ -100,34 +100,76 @@ fn logRulesDeleted(context: *anyopaque) void {
     log.warn("rules file deleted — workers will continue with current rules", .{});
 }
 
+/// Watch target for the rules file. A write bumps `counter`; a delete only
+/// logs a warning, and workers keep the rules they have.
+fn rulesTarget(path: []const u8, counter: *std.atomic.Value(u64)) WatchTarget {
+    return .{
+        .path = path,
+        .context = counter,
+        .on_write = bumpReloadCounter,
+        .on_delete = logRulesDeleted,
+    };
+}
+
 // ---------------------------------------------------------------------------
-// Linux: inotify
+// inotify definitions shared by both kernels
+//
+// The event bits and the event record are identical in Linux <sys/inotify.h>
+// and FreeBSD 15 <sys/inotify.h>. IN_CLOEXEC is O_CLOEXEC on both.
+// ---------------------------------------------------------------------------
+
+const IN = struct {
+    const CLOEXEC: u32 = @bitCast(std.c.O{ .CLOEXEC = true });
+    const CLOSE_WRITE: u32 = 0x8;
+    const MOVED_FROM: u32 = 0x40;
+    const MOVED_TO: u32 = 0x80;
+    const DELETE: u32 = 0x200;
+    const Q_OVERFLOW: u32 = 0x4000;
+};
+
+/// Header of one record read from an inotify descriptor; `len` bytes of
+/// NUL-padded name follow it.
+const Event = extern struct { wd: i32, mask: u32, cookie: u32, len: u32 };
+
+// ---------------------------------------------------------------------------
+// Machine-dependent gate: the only OS check in this file.
+//
+// FreeBSD added inotify(2) in 15.0. A build for an older FreeBSD target
+// would fail at link time on an undefined `inotify_add_watch`; the gate
+// stops it at compile time and names the target to use. Other systems
+// have no inotify and are rejected outright.
+// ---------------------------------------------------------------------------
+
+comptime {
+    switch (builtin.target.os.tag) {
+        .linux => {},
+        .freebsd => if (builtin.target.os.version_range.semver.min.major < 15)
+            @compileError("watcher: FreeBSD 15 or later required (native inotify)"),
+        else => @compileError("watcher: unsupported OS (Linux and FreeBSD 15+ only)"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// inotify
 // ---------------------------------------------------------------------------
 
 /// Generic inotify watcher. Watches the parent directory and filters by
-/// basename so it survives delete + recreate. Never returns.
+/// basename, so it survives delete + recreate and rename-into-place.
+/// Returns only if setup fails; the cause is logged. A read error after
+/// setup aborts the process.
 pub fn watchInotify(t: WatchTarget) void {
-    if (comptime builtin.target.os.tag != .linux) {
-        unreachable;
-    }
-    const posix = std.posix;
-    const linux = std.os.linux;
-
     const dir_path = std.fs.path.dirname(t.path) orelse ".";
     const basename = std.fs.path.basename(t.path);
 
-    // 0.16 removed the medium-level posix inotify wrappers; call the raw Linux
-    // syscalls and check errno directly.
-    const init_rc = linux.inotify_init1(linux.IN.CLOEXEC);
-    switch (linux.errno(init_rc)) {
+    const ifd = std.c.inotify_init1(IN.CLOEXEC);
+    switch (std.c.errno(ifd)) {
         .SUCCESS => {},
         else => |e| {
             log.err("inotify_init1: {s}", .{@tagName(e)});
             return;
         },
     }
-    const ifd: i32 = @intCast(init_rc);
-    defer _ = linux.close(ifd);
+    defer _ = std.c.close(ifd);
 
     // inotify_add_watch needs a null-terminated path.
     var dirz_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -135,13 +177,12 @@ pub fn watchInotify(t: WatchTarget) void {
         log.err("inotify watch path too long: '{s}'", .{dir_path});
         return;
     };
-    const add_rc = linux.inotify_add_watch(
+    const add_rc = std.c.inotify_add_watch(
         ifd,
         dirz.ptr,
-        linux.IN.CLOSE_WRITE | linux.IN.MOVED_TO |
-            linux.IN.DELETE | linux.IN.MOVED_FROM,
+        IN.CLOSE_WRITE | IN.MOVED_TO | IN.DELETE | IN.MOVED_FROM,
     );
-    switch (linux.errno(add_rc)) {
+    switch (std.c.errno(add_rc)) {
         .SUCCESS => {},
         else => |e| {
             log.err("inotify_add_watch '{s}': {s}", .{ dir_path, @tagName(e) });
@@ -149,177 +190,34 @@ pub fn watchInotify(t: WatchTarget) void {
         },
     }
 
-    var buf: [4096]u8 align(@alignOf(linux.inotify_event)) = undefined;
+    var buf: [4096]u8 align(@alignOf(Event)) = undefined;
     while (true) {
-        const n = posix.read(ifd, &buf) catch |err| {
+        const n = std.posix.read(ifd, &buf) catch |err| {
             if (err == error.Interrupted) continue;
             log.err("inotify read: {s} — hot-reload permanently disabled, aborting", .{@errorName(err)});
             std.process.abort();
         };
-        const ev_hdr = @sizeOf(linux.inotify_event);
+        const ev_hdr = @sizeOf(Event);
         var offset: usize = 0;
         while (offset + ev_hdr <= n) {
-            const ev: *const linux.inotify_event = @alignCast(@ptrCast(&buf[offset]));
+            const ev: *const Event = @alignCast(@ptrCast(&buf[offset]));
             const event_total = ev_hdr + ev.len;
             if (ev.len > 0) {
                 const name_bytes = buf[offset + ev_hdr .. offset + event_total];
                 const name = std.mem.sliceTo(name_bytes, 0);
                 if (std.mem.eql(u8, name, basename)) {
-                    if (ev.mask & (linux.IN.DELETE | linux.IN.MOVED_FROM) != 0) {
+                    if (ev.mask & (IN.DELETE | IN.MOVED_FROM) != 0) {
                         if (t.on_delete) |d| d(t.context);
-                    } else if (ev.mask & (linux.IN.CLOSE_WRITE | linux.IN.MOVED_TO) != 0) {
+                    } else if (ev.mask & (IN.CLOSE_WRITE | IN.MOVED_TO) != 0) {
                         t.on_write(t.context);
                     }
                 }
-            } else if (ev.mask & linux.IN.Q_OVERFLOW != 0) {
+            } else if (ev.mask & IN.Q_OVERFLOW != 0) {
                 log.warn("inotify: event queue overflowed — some change events may have been missed for '{s}'", .{t.path});
             }
             offset += event_total;
         }
     }
-}
-
-/// Rules-watcher wrapper: increments `counter` on every change.
-fn watcherInotify(rules_path: []const u8, counter: *std.atomic.Value(u64)) void {
-    watchInotify(.{
-        .path = rules_path,
-        .context = counter,
-        .on_write = bumpReloadCounter,
-        .on_delete = logRulesDeleted,
-    });
-}
-
-// ---------------------------------------------------------------------------
-// FreeBSD: kqueue / EVFILT_VNODE
-// ---------------------------------------------------------------------------
-
-/// Generic kqueue watcher (FreeBSD). Never returns.
-pub fn watchKqueue(t: WatchTarget) void {
-    if (comptime builtin.target.os.tag != .freebsd) {
-        unreachable;
-    }
-    const c = std.c;
-
-    // 0.16 removed the medium-level posix kqueue wrappers; call libc directly
-    // and check errno. The EVFILT/EV/NOTE constants now live in std.c.
-    const kq = c.kqueue();
-    switch (c.errno(kq)) {
-        .SUCCESS => {},
-        else => |e| {
-            log.err("kqueue: {s}", .{@tagName(e)});
-            return;
-        },
-    }
-    defer _ = c.close(kq);
-
-    // open needs a null-terminated path.
-    var pathz_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const pathz = std.mem.printSentinel(&pathz_buf, "{s}", .{t.path}, 0) catch {
-        log.err("kqueue watch path too long: '{s}'", .{t.path});
-        return;
-    };
-    const fd = c.open(pathz.ptr, .{ .ACCMODE = .RDONLY });
-    switch (c.errno(fd)) {
-        .SUCCESS => {},
-        else => |e| {
-            log.err("open '{s}': {s}", .{ t.path, @tagName(e) });
-            return;
-        },
-    }
-    defer _ = c.close(fd);
-
-    const change: c.Kevent = .{
-        .ident = @intCast(fd),
-        .filter = c.EVFILT.VNODE,
-        .flags = c.EV.ADD | c.EV.CLEAR,
-        .fflags = c.NOTE.WRITE | c.NOTE.RENAME | c.NOTE.DELETE,
-        .data = 0,
-        .udata = 0,
-    };
-
-    var events: [1]c.Kevent = undefined;
-    const reg_rc = c.kevent(kq, &[_]c.Kevent{change}, 1, &events, 0, null);
-    switch (c.errno(reg_rc)) {
-        .SUCCESS => {},
-        else => |e| {
-            log.err("kevent register: {s}", .{@tagName(e)});
-            return;
-        },
-    }
-
-    while (true) {
-        const n = c.kevent(kq, &events, 0, &events, events.len, null);
-        switch (c.errno(n)) {
-            .SUCCESS => {},
-            .INTR => continue,
-            else => |e| {
-                log.err("kevent wait: {s} — hot-reload permanently disabled, aborting", .{@tagName(e)});
-                std.process.abort();
-            },
-        }
-        if (n == 0) continue;
-        const fflags = events[0].fflags;
-        if (fflags & (c.NOTE.DELETE | c.NOTE.RENAME) != 0) {
-            if (t.on_delete) |d| d(t.context);
-        } else {
-            t.on_write(t.context);
-        }
-    }
-}
-
-/// Rules-watcher wrapper.
-fn watcherKqueue(rules_path: []const u8, counter: *std.atomic.Value(u64)) void {
-    watchKqueue(.{
-        .path = rules_path,
-        .context = counter,
-        .on_write = bumpReloadCounter,
-    });
-}
-
-// ---------------------------------------------------------------------------
-// Fallback: poll via stat() every `poll_ms` milliseconds
-// ---------------------------------------------------------------------------
-
-/// Generic poll watcher — stat()s `t.path` every `poll_ms`. The dev fallback
-/// for platforms without a kernel watcher; also used directly by tests.
-pub fn watchPoll(
-    t: WatchTarget,
-    io: std.Io,
-    poll_ms: u64,
-    stop: ?*const std.atomic.Value(bool),
-) void {
-    var last_mtime: i128 = 0;
-    while (stop == null or !stop.?.load(.acquire)) {
-        rt.sleepNs(io, poll_ms * std.time.ns_per_ms);
-        const stat = std.Io.Dir.cwd().statFile(io, t.path, .{}) catch {
-            if (last_mtime != 0) {
-                if (t.on_delete) |d| d(t.context);
-                last_mtime = 0;
-            }
-            continue;
-        };
-        const mtime: i128 = stat.mtime.nanoseconds;
-        if (last_mtime != 0 and mtime != last_mtime) {
-            t.on_write(t.context);
-        }
-        last_mtime = mtime;
-    }
-}
-
-/// Rules-watcher wrapper.
-fn watcherPoll(
-    rules_path: []const u8,
-    counter: *std.atomic.Value(u64),
-    io: std.Io,
-    poll_ms: u64,
-    stop: ?*const std.atomic.Value(bool),
-) void {
-    watchPoll(
-        .{ .path = rules_path, .context = counter, .on_write = bumpReloadCounter },
-        io,
-        poll_ms,
-        stop,
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -336,50 +234,17 @@ const LUA_V0 = "-- rules v0";
 const LUA_V1 = "-- rules v1";
 const LUA_V2 = "-- rules v2";
 
-test "watcherPoll detects file write within 1500ms" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    // Create initial file so the watcher can stat it on its first cycle.
-    {
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = "rules.lua", .data = LUA_V0 });
-    }
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path_len = try tmp.dir.realPathFile(testing.io, "rules.lua", &path_buf);
-    const path = path_buf[0..path_len];
-
+test "rulesTarget bumps the reload counter on write and handles delete" {
     var counter = std.atomic.Value(u64).init(0);
-    var stop    = std.atomic.Value(bool).init(false);
-
-    const Ctx = struct {
-        path: []const u8,
-        ctr:  *std.atomic.Value(u64),
-        stp:  *std.atomic.Value(bool),
-    };
-    const ctx = Ctx{ .path = path, .ctr = &counter, .stp = &stop };
-    const t = try std.Thread.spawn(.{}, struct {
-        fn run(c: Ctx) void {
-            watcherPoll(c.path, c.ctr, testing.io, 50, c.stp);
-        }
-    }.run, .{ctx});
-    defer { stop.store(true, .release); t.join(); }
-
-    // Let the watcher record the initial mtime (two poll cycles = 100ms).
-    rt.sleepNs(rt.io(), 110 * std.time.ns_per_ms);
-
-    // Write new content → changes mtime.
-    {
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = "rules.lua", .data = LUA_V1 });
-    }
-
-    // Watcher should detect within 1500ms total budget.
-    try testing.expect(test_util.waitAtLeast(&counter, test_util.atomicCount, 1, 1400));
+    const t = rulesTarget("rules.lua", &counter);
+    try testing.expect(t.on_delete != null);
+    t.on_write(t.context);
+    try testing.expectEqual(@as(u64, 1), counter.load(.acquire));
+    t.on_delete.?(t.context);
+    try testing.expectEqual(@as(u64, 1), counter.load(.acquire));
 }
 
-test "(Linux) inotify: 3 writes 200ms apart (CLOSE_WRITE) → counter >= 3 within 2s" {
-    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
-
+test "inotify: 3 writes 200ms apart (CLOSE_WRITE) → counter >= 3 within 2s" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -399,7 +264,7 @@ test "(Linux) inotify: 3 writes 200ms apart (CLOSE_WRITE) → counter >= 3 withi
     };
     const ctx = Ctx{ .path = path, .ctr = &counter };
     const t = try std.Thread.spawn(.{}, struct {
-        fn run(c: Ctx) void { watcherInotify(c.path, c.ctr); }
+        fn run(c: Ctx) void { watchInotify(rulesTarget(c.path, c.ctr)); }
     }.run, .{ctx});
     t.detach();
 
@@ -414,9 +279,7 @@ test "(Linux) inotify: 3 writes 200ms apart (CLOSE_WRITE) → counter >= 3 withi
     try testing.expect(test_util.waitAtLeast(&counter, test_util.atomicCount, 3, 2000));
 }
 
-test "(Linux) atomic rename (tmp → rules.lua) → counter incremented within 2000ms" {
-    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
-
+test "atomic rename (tmp → rules.lua) → counter incremented within 2000ms" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -436,7 +299,7 @@ test "(Linux) atomic rename (tmp → rules.lua) → counter incremented within 2
     };
     const ctx = Ctx{ .path = path, .ctr = &counter };
     const t = try std.Thread.spawn(.{}, struct {
-        fn run(c: Ctx) void { watcherInotify(c.path, c.ctr); }
+        fn run(c: Ctx) void { watchInotify(rulesTarget(c.path, c.ctr)); }
     }.run, .{ctx});
     t.detach();
 
@@ -455,9 +318,7 @@ test "(Linux) atomic rename (tmp → rules.lua) → counter incremented within 2
     try testing.expect(test_util.waitAtLeast(&counter, test_util.atomicCount, 1, 2000));
 }
 
-test "(Linux) file deletion fires the on_delete callback exactly once" {
-    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
-
+test "file deletion fires the on_delete callback exactly once" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -519,4 +380,17 @@ test "(Linux) file deletion fires the on_delete callback exactly once" {
     rt.sleepNs(rt.io(), 100 * std.time.ns_per_ms);
     try testing.expectEqual(@as(u64, 1), counters.deletes.load(.acquire));
     try testing.expectEqual(@as(u64, 0), counters.writes.load(.acquire));
+}
+
+test "inotify event bits and record layout match the Linux ABI" {
+    const L = std.os.linux;
+    try testing.expectEqual(L.IN.CLOSE_WRITE, IN.CLOSE_WRITE);
+    try testing.expectEqual(L.IN.MOVED_FROM,  IN.MOVED_FROM);
+    try testing.expectEqual(L.IN.MOVED_TO,    IN.MOVED_TO);
+    try testing.expectEqual(L.IN.DELETE,      IN.DELETE);
+    try testing.expectEqual(L.IN.Q_OVERFLOW,  IN.Q_OVERFLOW);
+    try testing.expectEqual(L.IN.CLOEXEC,     IN.CLOEXEC);
+    try testing.expectEqual(@sizeOf(L.inotify_event), @sizeOf(Event));
+    try testing.expectEqual(@offsetOf(L.inotify_event, "mask"), @offsetOf(Event, "mask"));
+    try testing.expectEqual(@offsetOf(L.inotify_event, "len"),  @offsetOf(Event, "len"));
 }

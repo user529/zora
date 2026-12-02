@@ -32,9 +32,13 @@ the startup log mark the current contracts.
 
 | Requirement | Version |
 |---|---|
-| Zig | 0.17.0 |
+| Zig | 0.17.1 |
 | Linux | x86_64, kernel ≥ 5.10 (inotify) |
-| FreeBSD | x86_64, 14+ (kqueue) |
+| FreeBSD | x86_64, 15.0+ (inotify) |
+
+FreeBSD added inotify(2) in 15.0, and zora uses it on both systems. A binary
+built for FreeBSD 15 does not start on FreeBSD 14: the dynamic linker cannot
+find the `inotify_*` symbols.
 
 No other runtime dependencies. The build compiles SQLite and Lua 5.4 into
 the binary.
@@ -64,14 +68,18 @@ zig build
 # Production build
 zig build -Doptimize=fast
 
-# Cross-compile for FreeBSD from Linux
-zig build -Dtarget=x86_64-freebsd -Doptimize=fast
+# Cross-compile for FreeBSD 15 from Linux
+zig build -Dtarget=x86_64-freebsd.15.0 -Doptimize=fast
 
 # Run unit tests
 zig build test
 ```
 
 The resulting binary is `zig-out/bin/zora`.
+
+The FreeBSD target needs the `.15.0` suffix. Plain `x86_64-freebsd` means
+FreeBSD 14.0, which has no inotify, and the build stops with an error that
+names the target to use.
 
 ### CPU target
 
@@ -586,8 +594,10 @@ would block every other writer for the length of the network call.
 
 ## Hot-Reload
 
-Zora watches `RULES_FILE` for changes using kernel APIs (inotify on Linux,
-kqueue on FreeBSD). No polling, no restart required.
+Zora watches the directory that holds `RULES_FILE` with inotify, on Linux and
+on FreeBSD 15. It reacts only to events for the rules file's name, so an edit
+in place, a rename into place, and a delete followed by a new file are all
+seen. No polling, no restart required.
 
 **How to update rules:**
 
@@ -610,8 +620,9 @@ vim rules/rules.lua
    `worker N: reload failed` at `WARN` level and keeps the `on_message` it
    already had. The counter copy still advances, so a broken file is not
    retried until the file changes again.
-4. If the rules file is deleted, the workers keep their current rules. On Linux
-   the watcher also logs a warning.
+4. If the rules file is deleted or renamed away, the workers keep their current
+   rules and the watcher logs a warning. A new file under the same name counts
+   as a change.
 
 Each worker reloads on its own, so during a reload some workers may run the
 new rules for a short window while others still run the old ones.
@@ -833,7 +844,7 @@ between scrapes.
 | `zora_rules_reloads_total{outcome}` | counter | Hot reloads of the rules file. `outcome`: `ok`, `failed` |
 | `zora_scheduler_jobs_fired_total` | counter | Scheduled jobs claimed and dispatched to workers |
 | `zora_route_overflow_total` | counter | Updates placed on a non-primary worker because the primary queue was full |
-| `zora_route_drop_total` | counter | Updates dropped after the request was read, because every worker queue filled in the meantime. A connection shed at accept time, when every queue is already full, gets `503` and is not counted here |
+| `zora_route_drop_total` | counter | Webhook connections the server dropped for lack of capacity: every worker queue full (`503`), the connection limit of 1024 reached (closed without a response), or no memory for the request body (`500`). The server counts connections, not updates: at accept time it has not read the request yet. Telegram sends a dropped update again later |
 | `zora_throttle_429_total` | counter | HTTP 429 responses observed from the Telegram API |
 | `zora_throttle_delayed_total` | counter | Calls parked in the delay queue by rate limiting |
 | `zora_throttle_shed_total` | counter | Calls dropped on delay-queue overflow |
@@ -856,9 +867,10 @@ A ready-made Grafana dashboard covering every metric above ships at
 Prometheus datasource when prompted. `docs/grafana/check-dashboard.sh` checks
 the dashboard still covers every metric this build exposes.
 
-The `route_overflow` and `route_drop` counters record where the
-`hash(user_id) % worker_count` affinity relaxes under load — see
-[State Management](#concurrency).
+`route_overflow` records where the `hash(user_id) % worker_count` affinity
+relaxes under load — see [State Management](#concurrency). `route_drop`
+records load the server could not take at all; a rate above zero means zora
+does not keep up with the webhook traffic.
 
 ### The deprecated `METRICS_LOG` snapshot
 

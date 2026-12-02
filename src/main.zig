@@ -505,7 +505,6 @@ fn run(allocator: std.mem.Allocator, io: std.Io, env: std.process.Environ.Map) !
             watcher.WatcherArgs{
                 .rules_path = rules_path,
                 .allocator = allocator,
-                .io = io,
             },
         }) catch |err| startFailed(err);
         watcher_t.detach();
