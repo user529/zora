@@ -6,6 +6,11 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     // --- release: read from RELEASE file ---
+    // The configure step runs in its own process and caches its result. A file
+    // it reads, or a command it runs, is invisible to that cache unless the
+    // script declares it; otherwise a new RELEASE or branch reuses the old
+    // options.
+    b.dependOnFileContents(b.path("RELEASE"));
     const release_number: u32 = blk: {
         const io = b.graph.io;
         const content = b.root.root_dir.handle.readFileAlloc(io, "RELEASE", b.allocator, .limited(16)) catch break :blk 0;
@@ -15,6 +20,13 @@ pub fn build(b: *std.Build) void {
     };
 
     // --- git_branch: branch name at build time, falls back to "unknown" ---
+    // `.git/HEAD` names the branch, so it is the input to declare. In a git
+    // worktree `.git` is a file and HEAD lives elsewhere, and without a
+    // checkout there is no HEAD: then the configuration is not cached at all.
+    if (b.root.root_dir.handle.statFile(b.graph.io, ".git/HEAD", .{})) |_|
+        b.dependOnFileContents(b.path(".git/HEAD"))
+    else |_|
+        b.graph.poisonCache();
     const git_branch: []const u8 = blk: {
         const result = std.process.run(b.allocator, b.graph.io, .{
             .argv = &.{ "git", "rev-parse", "--abbrev-ref", "HEAD" },
@@ -32,10 +44,8 @@ pub fn build(b: *std.Build) void {
     // --- ThreadSanitizer option ---
     // Enable with: zig build -Dsanitize-thread
     // Requires the LLVM backend: Zig's self-hosted backend silently accepts
-    // -fsanitize-thread but emits no instrumentation.  When this option is
-    // set, use_llvm is forced true on the exe step so Debug builds also work.
-    // SQLite C code is excluded via -fno-sanitize=thread to avoid false
-    // positives from SQLITE_THREADSAFE=2 global-init (safe but unguarded).
+    // -fsanitize-thread but emits no instrumentation, so the exe step forces
+    // use_llvm when the option is set.
     const sanitize_thread: ?bool = b.option(bool, "sanitize-thread", "Enable ThreadSanitizer (TSan); forces LLVM backend");
 
     // Shared C-header translation base (aro-based translate-c package).
@@ -55,14 +65,15 @@ pub fn build(b: *std.Build) void {
     const ziglua_dep = b.dependency("ziglua", .{
         .target = target,
         .optimize = optimize,
-        .lang = .lua54,
+        .lang = .lua55,
     });
     const ziglua_mod = ziglua_dep.module("zlua");
 
     // --- SQLite compile flags ---
-    // -fno-sanitize=thread: exclude SQLite C code from TSan instrumentation.
-    // Each worker owns its own connection (SQLITE_THREADSAFE=2 guarantee), so
-    // SQLite's global-init races are structural false positives, not real bugs.
+    // SQLITE_THREADSAFE=1 (serialized): multi-thread mode (2) raced in
+    // sqlite3_initialize when workers opened their connections at the same
+    // time, and crashed. -fno-sanitize=thread keeps the SQLite C code out of
+    // TSan instrumentation, so TSan reports races in zora's own code only.
     // The flag is a no-op when TSan is not enabled.
     const sqlite_flags: []const []const u8 = &.{
         "-DSQLITE_THREADSAFE=1",
@@ -82,20 +93,14 @@ pub fn build(b: *std.Build) void {
     });
     exe_mod.addOptions("build_options", options);
     exe_mod.addImport("ziglua", ziglua_mod);
-    exe_mod.addImport("c", sqlite_mod);
-    exe_mod.addCSourceFile(.{
-        .file = b.path("vendor/sqlite3.c"),
-        .flags = sqlite_flags,
-    });
-    exe_mod.addIncludePath(b.path("vendor"));
+    addSqlite(b, exe_mod, sqlite_mod, sqlite_flags);
 
     const exe = b.addExecutable(.{
         .name = "zora",
         .root_module = exe_mod,
     });
 
-    // TSan requires the LLVM backend; self-hosted backend silently drops
-    // instrumentation.  Forcing use_llvm here makes Debug+TSan work too.
+    // TSan needs the LLVM backend, in debug builds too.
     if (sanitize_thread != null) exe.use_llvm = true;
 
     b.installArtifact(exe);
@@ -117,12 +122,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    migrate_mod.addImport("c", sqlite_mod);
-    migrate_mod.addCSourceFile(.{
-        .file = b.path("vendor/sqlite3.c"),
-        .flags = sqlite_flags,
-    });
-    migrate_mod.addIncludePath(b.path("vendor"));
+    addSqlite(b, migrate_mod, sqlite_mod, sqlite_flags);
 
     const migrate_exe = b.addExecutable(.{
         .name = "zora-migrate",
@@ -135,6 +135,32 @@ pub fn build(b: *std.Build) void {
     migrate_run.addPassthruArgs();
     const migrate_step = b.step("migrate", "Run the v1 -> v2 state database migration tool");
     migrate_step.dependOn(&migrate_run.step);
+
+    // --- zora-check executable ---
+    // Standalone rules checker: it runs a rules file through the worker's
+    // engine and loader with `bot.*` stubbed. It takes the same ziglua and
+    // SQLite wiring as the server module, because lua_api imports
+    // state_store, but no `build_options`.
+    const check_mod = b.createModule(.{
+        .root_source_file = b.path("src/check.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    check_mod.addImport("ziglua", ziglua_mod);
+    addSqlite(b, check_mod, sqlite_mod, sqlite_flags);
+
+    const check_exe = b.addExecutable(.{
+        .name = "zora-check",
+        .root_module = check_mod,
+    });
+    b.installArtifact(check_exe);
+
+    const check_run = b.addRunArtifact(check_exe);
+    check_run.step.dependOn(b.getInstallStep());
+    check_run.addPassthruArgs();
+    const check_step = b.step("zora-check", "Check a rules file the way a worker loads it");
+    check_step.dependOn(&check_run.step);
 
     // --- test step ---
     const test_step = b.step("test", "Run all tests");
@@ -153,6 +179,7 @@ pub fn build(b: *std.Build) void {
         "src/tg_schema.zig",
         "src/lua_engine.zig",
         "src/lua_api.zig",
+        "src/rules_snapshot.zig",
         "src/watcher.zig",
         "src/worker.zig",
         "src/delay.zig",
@@ -162,6 +189,7 @@ pub fn build(b: *std.Build) void {
         "src/metrics_server.zig",
         "src/main.zig",
         "src/migrate.zig",
+        "src/check.zig",
     };
 
     for (src_files) |src| {
@@ -173,25 +201,36 @@ pub fn build(b: *std.Build) void {
         });
         test_mod.addOptions("build_options", options);
         test_mod.addImport("ziglua", ziglua_mod);
-        test_mod.addImport("c", sqlite_mod);
-        test_mod.addCSourceFile(.{
-            .file = b.path("vendor/sqlite3.c"),
-            .flags = sqlite_flags,
-        });
-        test_mod.addIncludePath(b.path("vendor"));
+        addSqlite(b, test_mod, sqlite_mod, sqlite_flags);
 
+        // A test binary also collects the tests of every file its root
+        // imports, so without a filter main.zig alone would rerun most of the
+        // suite. The filter keeps each binary to its own file's tests
+        // ("<stem>.test."), so `zig build test` runs every test once.
+        const base = std.fs.path.stem(src);
         const unit_tests = b.addTest(.{
             .root_module = test_mod,
+            .filters = &.{b.fmt("{s}.test.", .{base})},
         });
 
         const run_tests = b.addRunArtifact(unit_tests);
         test_step.dependOn(&run_tests.step);
 
         // Per-module step: "test-<basename>" (e.g. src/types.zig -> test-types).
-        // Lets the migration validate one module at a time.
-        const base = std.fs.path.stem(src);
+        // Runs one module's tests alone.
         const step_name = b.fmt("test-{s}", .{base});
         const mod_step = b.step(step_name, b.fmt("Run {s} tests", .{src}));
         mod_step.dependOn(&run_tests.step);
     }
+}
+
+/// Give `mod` SQLite: the translated header as the `c` import, and the
+/// vendored amalgamation compiled with `flags`.
+fn addSqlite(b: *std.Build, mod: *std.Build.Module, sqlite_mod: *std.Build.Module, flags: []const []const u8) void {
+    mod.addImport("c", sqlite_mod);
+    mod.addCSourceFile(.{
+        .file = b.path("vendor/sqlite3.c"),
+        .flags = flags,
+    });
+    mod.addIncludePath(b.path("vendor"));
 }

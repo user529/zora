@@ -70,6 +70,7 @@ const worker_mod = @import("worker.zig");
 const disp_mod = @import("dispatcher.zig");
 const server_mod = @import("server.zig");
 const watcher = @import("watcher.zig");
+const rules_snapshot = @import("rules_snapshot.zig");
 const lua_engine = @import("lua_engine.zig");
 const tg_schema = @import("tg_schema.zig");
 const metrics_mod = @import("metrics.zig");
@@ -95,6 +96,7 @@ pub const GIT_BRANCH: []const u8 = build_opts.git_branch;
 var g_stop: Latch = undefined;
 var g_metrics = metrics_mod.Metrics{};
 var g_schema_slot: tg_schema.SchemaSlot = undefined;
+var g_rules_slot: rules_snapshot.RulesSlot = undefined;
 
 fn sigStop(sig: std.posix.SIG) callconv(std.lang.CallingConvention.c) void {
     _ = sig;
@@ -105,21 +107,25 @@ fn sigStop(sig: std.posix.SIG) callconv(std.lang.CallingConvention.c) void {
 // Startup banner
 // ---------------------------------------------------------------------------
 
-/// Write the startup banner to `writer`: the six identity fields (branch,
-/// release, schema, rules_api, api_validation, and enc — on/off, never the
-/// passphrase itself). Used by the production startup path (which formats
-/// then `log.info`s the result) and by tests (which inspect the output
-/// directly, since test_runner.zig owns the std.log backend).
-fn writeBanner(writer: *std.Io.Writer, validation: types.ValidationMode, enc: bool) std.Io.Writer.Error!void {
+/// Write the startup banner to `writer`. It has eight identity fields:
+/// `branch`, `release`, `schema`, `rules_api`, `lua` (the Lua release built
+/// in), `api_validation`, `enc` (on or off, never the passphrase itself) and
+/// `rules_hash` (the SHA-256 prefix of the rules snapshot published at
+/// startup, or `none`). The production startup path formats the banner and
+/// then `log.info`s it. Tests read the output directly, because
+/// `test_runner.zig` owns the `std.log` backend.
+fn writeBanner(writer: *std.Io.Writer, validation: types.ValidationMode, enc: bool, rules: ?rules_snapshot.RulesId) std.Io.Writer.Error!void {
     try writer.print(
-        "zora starting (branch={s} release={d} schema={d} rules_api={d} api_validation={s} enc={s})",
+        "zora starting (branch={s} release={d} schema={d} rules_api={d} lua={s} api_validation={s} enc={s} rules_hash={f})",
         .{
             GIT_BRANCH,
             RELEASE,
             state_store.SCHEMA_VERSION,
             lua_engine.RULES_API_VERSION,
+            lua_engine.LUA_RELEASE,
             @tagName(validation),
             if (enc) "on" else "off",
+            rules_snapshot.orHash(rules),
         },
     );
 }
@@ -279,10 +285,19 @@ fn run(allocator: std.mem.Allocator, io: std.Io, env: std.process.Environ.Map) !
     std.posix.sigaction(std.posix.SIG.TERM, &sa, null);
     std.posix.sigaction(std.posix.SIG.INT, &sa, null);
 
+    // ── Rules snapshot v1 (hot-reloadable; unreadable file → workers start empty)
+    // `g_rules_slot` is a module global for the same reason as `g_schema_slot`:
+    // the detached rules watcher holds a pointer to it after run() returns.
+    // The workers load this snapshot, never the file itself.
+    g_rules_slot = try rules_snapshot.RulesSlot.init(allocator, io, cfg.rules_file);
+    const startup_rules: ?rules_snapshot.RulesId = if (g_rules_slot.refresh()) |p| p.new else null;
+
     // ── Startup banner — before the acquire phase ─────────────────────────────
-    var banner_buf: [256]u8 = undefined;
+    // Every field but the branch fits in 158 B (u32s at 10 digits, the
+    // longest mode and hash), so the write cannot fail.
+    var banner_buf: [192 + GIT_BRANCH.len]u8 = undefined;
     var banner_fw = std.Io.Writer.fixed(&banner_buf);
-    writeBanner(&banner_fw, cfg.api_validation, cfg.state_encryption_key != null) catch {}; // 256 B covers all fields
+    writeBanner(&banner_fw, cfg.api_validation, cfg.state_encryption_key != null, startup_rules) catch {};
     log.info("{s}", .{banner_fw.buffered()});
 
     // Effective configuration (secrets partially masked) — one line per param.
@@ -474,14 +489,13 @@ fn run(allocator: std.mem.Allocator, io: std.Io, env: std.process.Environ.Map) !
         worker_threads[i] = std.Thread.spawn(.{ .stack_size = types.THREAD_STACK_SIZE }, worker_mod.workerThread, .{
             worker_mod.WorkerArgs{
                 .id = @intCast(i),
-                .rules_path = cfg.rules_file,
+                .rules = &g_rules_slot,
                 .allocator = allocator,
                 .io = io,
                 .queue = &wqs[i],
                 .dispatcher_queue = &disp_q,
                 .db = &dbs[i],
                 .stop = &stop,
-                .reload_ver = &watcher.reload_version,
                 .schema = &g_schema_slot,
                 .validation = cfg.api_validation,
                 .json_max_bytes = cfg.json_max_bytes,
@@ -497,15 +511,11 @@ fn run(allocator: std.mem.Allocator, io: std.Io, env: std.process.Environ.Map) !
 
     // ── Hot-reload watcher (detached; never joined) ───────────────────────────
     // Each detached watcher outlives `cfg`, which run() frees on return, so
-    // it gets its own copy of its path, made here before the spawn: no
-    // watcher thread ever reads `cfg`.
+    // no watcher thread ever reads `cfg`: the rules watcher reads the path
+    // the slot copied, the schema watcher a copy made here before the spawn.
     {
-        const rules_path = allocator.dupe(u8, cfg.rules_file) catch |err| startFailed(err);
         const watcher_t = std.Thread.spawn(.{ .stack_size = types.THREAD_STACK_SIZE }, watcher.watcherThread, .{
-            watcher.WatcherArgs{
-                .rules_path = rules_path,
-                .allocator = allocator,
-            },
+            &g_rules_slot,
         }) catch |err| startFailed(err);
         watcher_t.detach();
     }
@@ -611,8 +621,7 @@ const IntegrationStack = struct {
     disp_t: std.Thread,
     srv: *server_mod.Server,
     tmp: testing.TmpDir,
-    rules_path_buf: [std.fs.max_path_bytes + 1]u8,
-    rules_path: [:0]const u8,
+    rules: rules_snapshot.RulesSlot,
 
     // Shared by server, worker and dispatcher so counting runs the real path.
     metrics: metrics_mod.Metrics,
@@ -628,17 +637,12 @@ const IntegrationStack = struct {
         self.tmp = testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
 
-        // Write initial rules file.
+        // Write the rules file and publish it, as main does at startup.
         try self.tmp.dir.writeFile(testing.io, .{ .sub_path = "rules.lua", .data = rules_lua });
-
-        // Resolve the absolute path (null-terminated for Lua).
-        const ps_len = try self.tmp.dir.realPathFile(
-            testing.io,
-            "rules.lua",
-            self.rules_path_buf[0..std.fs.max_path_bytes],
-        );
-        self.rules_path_buf[ps_len] = 0;
-        self.rules_path = self.rules_path_buf[0..ps_len :0];
+        var path_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
+        self.rules = try rules_snapshot.RulesSlot.init(test_alloc, testing.io, try test_util.tmpDbPath(&self.tmp, "rules.lua", &path_buf));
+        errdefer self.rules.deinit();
+        _ = self.rules.refresh();
 
         self.stop = std.atomic.Value(bool).init(false);
         self.worker_q = try Queue(types.WorkItem).init(test_alloc, testing.io, 64);
@@ -657,14 +661,13 @@ const IntegrationStack = struct {
         self.worker_t = try std.Thread.spawn(.{}, worker_mod.workerThread, .{
             worker_mod.WorkerArgs{
                 .id = 0,
-                .rules_path = self.rules_path,
+                .rules = &self.rules,
                 .allocator = std.heap.page_allocator,
                 .io = testing.io,
                 .queue = &self.worker_q,
                 .dispatcher_queue = &self.disp_q,
                 .db = &self.db,
                 .stop = &self.stop,
-                .reload_ver = &watcher.reload_version,
                 .metrics = &self.metrics,
             },
         });
@@ -706,6 +709,7 @@ const IntegrationStack = struct {
         self.db.close();
         self.worker_q.deinit(test_alloc);
         self.disp_q.deinit(test_alloc);
+        self.rules.deinit();
         self.tmp.cleanup();
         test_alloc.destroy(self);
     }
@@ -758,13 +762,15 @@ fn postWebhook(address: std.Io.net.IpAddress, body: []const u8) !u16 {
     return std.fmt.parseInt(u16, code, 10) catch error.BadResponse;
 }
 
-test "startup banner contains all six identity fields" {
+test "startup banner contains all eight identity fields" {
     // The production startup path formats the banner via writeBanner then
     // log.info()s it; test_runner.zig owns the std.log backend, so the test
     // inspects writeBanner's output directly (the same string the banner logs).
     var buf: [256]u8 = undefined;
     var fw = std.Io.Writer.fixed(&buf);
-    try writeBanner(&fw, .warn, false);
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("abc", &hash, .{});
+    try writeBanner(&fw, .warn, false, .{ .version = 1, .hash = hash });
     const banner = fw.buffered();
 
     // The banner prefix and every field name=value must be present.
@@ -784,10 +790,19 @@ test "startup banner contains all six identity fields" {
     try testing.expect(std.mem.find(u8, banner, rel) != null);
     try testing.expect(std.mem.find(u8, banner, sch) != null);
     try testing.expect(std.mem.find(u8, banner, api) != null);
+    // `lua` follows `rules_api` and names the Lua built into the binary.
+    try testing.expect(std.mem.find(u8, banner, "rules_api=1 lua=" ++ lua_engine.LUA_RELEASE ++ " ") != null);
     // api_validation reflects the passed mode (proves the field is not hard-coded).
     try testing.expect(std.mem.find(u8, banner, "api_validation=warn") != null);
     // enc reflects the passed flag (false -> off).
     try testing.expect(std.mem.find(u8, banner, "enc=off") != null);
+    // `rules_hash` names the hash and shows the prefix `sha256sum` prints.
+    try testing.expect(std.mem.find(u8, banner, "rules_hash=sha256:ba7816bf8f01)") != null);
+
+    var none_buf: [256]u8 = undefined;
+    var none_fw = std.Io.Writer.fixed(&none_buf);
+    try writeBanner(&none_fw, .warn, false, null);
+    try testing.expect(std.mem.find(u8, none_fw.buffered(), "rules_hash=none)") != null);
 }
 
 // End-to-end smoke test: the module tests cover each component; this one

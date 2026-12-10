@@ -1156,6 +1156,10 @@ test "an oversize response is rejected and counted" {
         .io = testing.io,
         .metrics = &m,
     }});
+    defer {
+        dq.close();
+        disp.join();
+    }
 
     try dq.push(.{
         .method = try testing.allocator.dupe(u8, "sendMessage"),
@@ -1165,11 +1169,7 @@ test "an oversize response is rejected and counted" {
     // The request reaches the mock twice (reject → retry).
     try testing.expect(waitAtLeast(&mock.received, @TypeOf(mock.received).len, 2, 4000));
     // And the oversize counter is incremented.
-    _ = waitAtLeast(&m.response_oversize_total, atomicCount, 1, 4000);
-    dq.close();
-    disp.join();
-
-    try testing.expect(m.response_oversize_total.load(.monotonic) >= 1);
+    try testing.expect(waitAtLeast(&m.response_oversize_total, atomicCount, 1, 4000));
 }
 
 // Spins up: mock server + 1 dispatcher (with delay_q + blocked_until) + 1

@@ -2,9 +2,9 @@
 //!
 //! The generic primitive (`WatchTarget`, `watchInotify`) fires caller-supplied
 //! callbacks when a file changes, is replaced, or is removed; tg_schema.zig
-//! reuses it to watch the API schema.  The rules-reload helpers on top
-//! (`reload_version`, `WatcherArgs`, `watcherThread`) bump a global counter so
-//! workers reload rules.lua.
+//! reuses it to watch the API schema.  The rules watcher on top
+//! (`watcherThread`) publishes rules.lua into a `RulesSlot`
+//! (rules_snapshot.zig) on every write, so workers reload it.
 //!
 //! Public API:
 //!   WatchTarget             — a path plus on_write / on_delete callbacks.
@@ -12,46 +12,21 @@
 //!                             setup fails.
 //!                             Reacts to CLOSE_WRITE | MOVED_TO (write) and
 //!                             DELETE | MOVED_FROM (delete).
-//!   reload_version          — global atomic u64, starts at 0.
-//!   WatcherArgs             — arguments for watcherThread.
-//!   watcherThread(args)     — entry point for the dedicated rules watcher
+//!   watcherThread(slot)     — entry point for the dedicated rules watcher
 //!                             thread.
 //!
 //! The one machine-dependent check is the compile-time gate below the
 //! inotify definitions: it accepts Linux and FreeBSD 15+ and rejects every
 //! other target.
-//!
-//! Workers read reload_version with .acquire; the watcher bumps it with
-//! .release.
 
 const std     = @import("std");
 const builtin = @import("builtin");
 const rt      = @import("rt.zig");
 
+const rules_snapshot = @import("rules_snapshot.zig");
+const RulesSlot = rules_snapshot.RulesSlot;
+
 const log = std.log.scoped(.reload);
-
-// ---------------------------------------------------------------------------
-// Public: global reload counter
-// ---------------------------------------------------------------------------
-
-/// Monotonically increasing counter.  Workers keep a local copy and reload
-/// their Lua state whenever this value is ahead.
-pub var reload_version = std.atomic.Value(u64).init(0);
-
-// ---------------------------------------------------------------------------
-// Public: watcher thread arguments
-// ---------------------------------------------------------------------------
-
-pub const WatcherArgs = struct {
-    /// Path to the Lua rules file to watch. Owned by the watcher thread, which
-    /// frees it with `allocator` if it returns. The caller allocates it before
-    /// the spawn: the thread runs detached and may outlive the caller's copy,
-    /// so it must never read memory the caller frees.
-    rules_path: []const u8,
-    /// Allocator that owns `rules_path`.
-    /// Must remain valid for the lifetime of the watcher thread.
-    allocator: std.mem.Allocator,
-};
 
 // ---------------------------------------------------------------------------
 // Public: generic watch target — a path plus change callbacks.
@@ -73,26 +48,24 @@ pub const WatchTarget = struct {
 // Public: watcher thread entry point
 // ---------------------------------------------------------------------------
 
-/// Run the file watcher for the path in `args.rules_path`, taking ownership
-/// of it.  Never returns under normal operation.  Intended to be run as a
-/// dedicated `std.Thread`.
-pub fn watcherThread(args: WatcherArgs) void {
-    // Runs only if `watchInotify` fails to set up the watch: a read error
-    // after setup aborts the process instead of returning.
-    defer args.allocator.free(args.rules_path);
-    watchInotify(rulesTarget(args.rules_path, &reload_version));
+/// Run the file watcher that publishes the rules file into `slot`. Never
+/// returns under normal operation. Intended to be run as a dedicated
+/// `std.Thread`. `slot` must outlive the thread, which runs detached: main
+/// keeps it in a module global.
+pub fn watcherThread(slot: *RulesSlot) void {
+    watchInotify(rulesTarget(slot));
 }
 
 // ---------------------------------------------------------------------------
 // Signal
 // ---------------------------------------------------------------------------
 
-// Callbacks for the rules watcher — `context` is the reload_version counter.
+// Callbacks for the rules watcher — `context` is the `RulesSlot`.
 
-fn bumpReloadCounter(context: *anyopaque) void {
-    const counter: *std.atomic.Value(u64) = @alignCast(@ptrCast(context));
-    _ = counter.fetchAdd(1, .release);
-    log.info("rules.lua changed — workers will reload", .{});
+fn publishRules(context: *anyopaque) void {
+    const slot: *RulesSlot = @alignCast(@ptrCast(context));
+    const p = slot.refresh() orelse return;
+    log.info("rules.lua changed: {f} -> {f} — workers will reload", .{ rules_snapshot.orNone(p.old), p.new });
 }
 
 fn logRulesDeleted(context: *anyopaque) void {
@@ -100,13 +73,14 @@ fn logRulesDeleted(context: *anyopaque) void {
     log.warn("rules file deleted — workers will continue with current rules", .{});
 }
 
-/// Watch target for the rules file. A write bumps `counter`; a delete only
-/// logs a warning, and workers keep the rules they have.
-fn rulesTarget(path: []const u8, counter: *std.atomic.Value(u64)) WatchTarget {
+/// Watch target for the rules file. A write publishes a new snapshot when
+/// the bytes changed; a delete only logs a warning, and workers keep the
+/// rules they have.
+fn rulesTarget(slot: *RulesSlot) WatchTarget {
     return .{
-        .path = path,
-        .context = counter,
-        .on_write = bumpReloadCounter,
+        .path = slot.path,
+        .context = slot,
+        .on_write = publishRules,
         .on_delete = logRulesDeleted,
     };
 }
@@ -227,95 +201,85 @@ pub fn watchInotify(t: WatchTarget) void {
 const testing = std.testing;
 const test_util = @import("test_util.zig");
 
-// Valid Lua snippets used across watcher tests.
-// Each "version" is syntactically distinct so writing v1 after v0 always
-// changes the file's mtime.
+// Valid Lua snippets used across watcher tests. Their bytes differ, so
+// each write publishes a new snapshot rather than an unchanged one.
 const LUA_V0 = "-- rules v0";
 const LUA_V1 = "-- rules v1";
 const LUA_V2 = "-- rules v2";
 
-test "rulesTarget bumps the reload counter on write and handles delete" {
-    var counter = std.atomic.Value(u64).init(0);
-    const t = rulesTarget("rules.lua", &counter);
-    try testing.expect(t.on_delete != null);
-    t.on_write(t.context);
-    try testing.expectEqual(@as(u64, 1), counter.load(.acquire));
-    t.on_delete.?(t.context);
-    try testing.expectEqual(@as(u64, 1), counter.load(.acquire));
-}
-
-test "inotify: 3 writes 200ms apart (CLOSE_WRITE) → counter >= 3 within 2s" {
+test "rulesTarget publishes on write; a delete keeps the snapshot" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes + 16]u8 = undefined;
+    var slot = try RulesSlot.init(testing.allocator, testing.io, try test_util.tmpDbPath(&tmp, "rules.lua", &buf));
+    defer slot.deinit();
 
-    {
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = "rules.lua", .data = LUA_V0 });
-    }
+    const t = rulesTarget(&slot);
+    try testing.expect(t.on_delete != null);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "rules.lua", .data = LUA_V0 });
+    t.on_write(t.context);
+    t.on_delete.?(t.context);
+    try testing.expectEqual(@as(u64, 1), slot.version.load(.acquire));
+    try testing.expectEqualStrings(LUA_V0, slot.bytes.?);
+}
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path_len = try tmp.dir.realPathFile(testing.io, "rules.lua", &path_buf);
-    const path = path_buf[0..path_len];
-
-    var counter = std.atomic.Value(u64).init(0);
-
-    const Ctx = struct {
-        path: []const u8,
-        ctr:  *std.atomic.Value(u64),
-    };
-    const ctx = Ctx{ .path = path, .ctr = &counter };
+/// Start a detached inotify watcher on a slot for `rules.lua` in `tmp`, and
+/// give the watch `settle_ms` to be established before the caller changes the
+/// file. The slot comes from `page_allocator` and is never freed: the
+/// detached watcher keeps a pointer to it after the test returns.
+fn spawnSlotWatcher(tmp: *const testing.TmpDir, settle_ms: u64) !*RulesSlot {
+    const buf = try std.heap.page_allocator.alloc(u8, std.fs.max_path_bytes + 16);
+    const slot = try std.heap.page_allocator.create(RulesSlot);
+    slot.* = try RulesSlot.init(std.heap.page_allocator, testing.io, try test_util.tmpDbPath(tmp, "rules.lua", buf));
     const t = try std.Thread.spawn(.{}, struct {
-        fn run(c: Ctx) void { watchInotify(rulesTarget(c.path, c.ctr)); }
-    }.run, .{ctx});
+        fn run(s: *RulesSlot) void { watchInotify(rulesTarget(s)); }
+    }.run, .{slot});
     t.detach();
+    rt.sleepNs(rt.io(), settle_ms * std.time.ns_per_ms);
+    return slot;
+}
 
-    rt.sleepNs(rt.io(), 20 * std.time.ns_per_ms);
+/// 1 once `slot` holds `LUA_V0`, else 0: a count for test_util.waitAtLeast().
+fn holdsV0(slot: *RulesSlot) usize {
+    const snap = (slot.snapshot() catch return 0) orelse return 0;
+    defer slot.gpa.free(snap.bytes);
+    return if (std.mem.eql(u8, snap.bytes, LUA_V0)) 1 else 0;
+}
 
+test "inotify: 3 writes 200ms apart (CLOSE_WRITE) → the last one is published within 2s" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "rules.lua", .data = LUA_V0 });
+    const slot = try spawnSlotWatcher(&tmp, 20);
+
+    // The slot starts empty, so only a write event can fill it. A watcher
+    // delayed past a later write reads that write's bytes, and the next
+    // event finds them unchanged: the test checks the outcome, the last
+    // bytes published, not the number of versions.
     const versions = [_][]const u8{ LUA_V1, LUA_V2, LUA_V0 };
     for (versions, 0..) |ver, n| {
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "rules.lua", .data = ver });
         if (n < 2) rt.sleepNs(rt.io(), 200 * std.time.ns_per_ms);
     }
 
-    try testing.expect(test_util.waitAtLeast(&counter, test_util.atomicCount, 3, 2000));
+    try testing.expect(test_util.waitAtLeast(slot, holdsV0, 1, 2000));
 }
 
-test "atomic rename (tmp → rules.lua) → counter incremented within 2000ms" {
+test "atomic rename (tmp → rules.lua) → version bumped within 2000ms" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-
-    {
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = "rules.lua", .data = LUA_V0 });
-    }
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path_len = try tmp.dir.realPathFile(testing.io, "rules.lua", &path_buf);
-    const path = path_buf[0..path_len];
-
-    var counter = std.atomic.Value(u64).init(0);
-
-    const Ctx = struct {
-        path: []const u8,
-        ctr:  *std.atomic.Value(u64),
-    };
-    const ctx = Ctx{ .path = path, .ctr = &counter };
-    const t = try std.Thread.spawn(.{}, struct {
-        fn run(c: Ctx) void { watchInotify(rulesTarget(c.path, c.ctr)); }
-    }.run, .{ctx});
-    t.detach();
-
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "rules.lua", .data = LUA_V0 });
     // De-flake: under parallel-suite load, inotify MOVED_TO delivery races
     // OS scheduling. Give the watch a full 50 ms to be established before the
-    // rename, and poll the counter over a 2000 ms window (matching the
+    // rename, and poll the version over a 2000 ms window (matching the
     // CLOSE_WRITE test's tolerance) rather than a single short wait.
-    rt.sleepNs(rt.io(), 50 * std.time.ns_per_ms);
+    const slot = try spawnSlotWatcher(&tmp, 50);
 
     // Atomic write: write to tmp then rename.
-    {
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = "rules.lua.tmp", .data = LUA_V1 });
-    }
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "rules.lua.tmp", .data = LUA_V1 });
     try tmp.dir.rename("rules.lua.tmp", tmp.dir, "rules.lua", testing.io);
 
-    try testing.expect(test_util.waitAtLeast(&counter, test_util.atomicCount, 1, 2000));
+    try testing.expect(test_util.waitAtLeast(&slot.version, test_util.atomicCount, 1, 2000));
 }
 
 test "file deletion fires the on_delete callback exactly once" {

@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const state_store = @import("state_store.zig");
+const config = @import("config.zig");
 
 // The tool's own SQLite binding for the read-only source connection, sharing
 // the same translated `"c"` module as state_store.zig — but a separate
@@ -308,10 +309,10 @@ pub fn main(init: std.process.Init) u8 {
         return 2;
     };
 
-    // Own the passphrase so it can be zeroed after the last key derivation. The
-    // presence of STATE_ENCRYPTION_KEY selects the output mode, exactly as the
-    // server gates encryption.
-    const key: ?[]u8 = if (init.environ_map.get("STATE_ENCRYPTION_KEY")) |v|
+    // Own the passphrase so it can be zeroed after the last key derivation.
+    // config.encryptionKey() selects the output mode, exactly as the server
+    // gates encryption: an empty value counts as unset.
+    const key: ?[]u8 = if (config.encryptionKey(init.environ_map.*)) |v|
         gpa.dupe(u8, v) catch {
             log.err("out of memory", .{});
             return 1;
