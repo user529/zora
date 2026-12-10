@@ -4,7 +4,10 @@
 //!
 //! Lifecycle:
 //!   init(allocator, ctx)  → allocates Lua state, opens safe stdlib, registers bot.*
-//!   loadFile(path)        → doFile (replaces current chunk)
+//!   loadBuffer(bytes, path, diag)
+//!                         → run the rules file's bytes in a staging `_ENV`,
+//!                           check its handlers, merge into `_G`; error text
+//!                           into diag
 //!   startHandler(...)     → runs on_message/on_schedule as a new coroutine
 //!   resumeHandler(...)    → resumes a coroutine parked on I/O or a tracked send
 //!   deinit()              → closes Lua state
@@ -27,10 +30,26 @@ const Lua = ziglua.Lua;
 const log = std.log.scoped(.lua_engine);
 
 // ---------------------------------------------------------------------------
-// Version constant — increment on breaking bot.* API changes
+// Version constants: `RULES_API_VERSION` goes up on a breaking bot.* API
+// change; `LUA_RELEASE` follows the Lua the build links.
 // ---------------------------------------------------------------------------
 
 pub const RULES_API_VERSION: u32 = 1;
+
+/// The Lua release built into the binary, such as `5.5.1`. The startup
+/// banner and the `zora-check` report print it. translate-c cannot
+/// translate the header's own `LUA_RELEASE` macro, so the constant joins
+/// the three version numbers of `lua.h` instead.
+pub const LUA_RELEASE: []const u8 = std.fmt.comptimePrint("{d}.{d}.{d}", .{
+    ziglua.c.LUA_VERSION_MAJOR_N,
+    ziglua.c.LUA_VERSION_MINOR_N,
+    ziglua.c.LUA_VERSION_RELEASE_N,
+});
+
+/// Names of the global functions the engine calls. A rules file must define
+/// `on_message`; a function whose name is a near miss of one of these is
+/// taken for a misspelling (misspelledHandler()).
+pub const HANDLERS = [_][]const u8{ "on_message", "on_schedule" };
 
 // ---------------------------------------------------------------------------
 // Coroutine handle and outcome
@@ -90,12 +109,136 @@ fn logResumeError(main: *Lua, thread: *Lua, handler: []const u8, err: anyerror) 
     log.warn("{s} failed: {s}", .{ handler, trace });
 }
 
+/// Message handler for a rules chunk run under `pcall`: turn the error object
+/// into text and append the stack traceback, as msghandler() in the standalone
+/// `lua` interpreter does. It is a C function because the engine does not open
+/// the debug library.
+fn loadMsgHandler(state: ?*ziglua.LuaState) callconv(.c) c_int {
+    const lua: *Lua = @ptrCast(state.?);
+    const msg: [:0]const u8 = lua.toString(1) catch blk: {
+        if (lua.callMeta(1, "__tostring")) {
+            if (lua.typeOf(-1) == .string) return 1;
+        } else |_| {}
+        break :blk lua.pushFString("(error object is a %s value)", .{lua.typeNameIndex(1).ptr});
+    };
+    lua.traceback(lua, msg, 1);
+    return 1;
+}
+
+/// Room for the error text of one failed rules load.
+const LOAD_DIAG_BYTES: usize = 1024;
+const TRUNCATED_MARK = " [truncated]";
+
+/// Error text of a failed rules load, owned by the caller. Text longer than
+/// the buffer is cut at a UTF-8 character boundary and ends with
+/// " [truncated]".
+pub const LoadDiag = struct {
+    buf: [LOAD_DIAG_BYTES]u8 = undefined,
+    len: usize = 0,
+
+    pub fn text(self: *const LoadDiag) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    fn set(self: *LoadDiag, msg: []const u8) void {
+        if (msg.len <= self.buf.len) {
+            @memcpy(self.buf[0..msg.len], msg);
+            self.len = msg.len;
+            return;
+        }
+        // The cut backs up to the start of a UTF-8 sequence, so the kept text
+        // does not end in half a character.
+        var keep = self.buf.len - TRUNCATED_MARK.len;
+        while (keep > 0 and msg[keep] & 0xC0 == 0x80) keep -= 1;
+        @memcpy(self.buf[0..keep], msg[0..keep]);
+        @memcpy(self.buf[keep..][0..TRUNCATED_MARK.len], TRUNCATED_MARK);
+        self.len = keep + TRUNCATED_MARK.len;
+    }
+};
+
+/// Most edits a name may be away from a handler's and still count as a
+/// misspelling of it.
+const MISSPELL_EDITS: usize = 2;
+/// Longest name misspelledHandler() compares; a longer one is no near miss.
+const NAME_MAX: usize = blk: {
+    var longest: usize = 0;
+    for (HANDLERS) |h| longest = @max(longest, h.len);
+    break :blk longest + MISSPELL_EDITS;
+};
+
+/// Return the handler that `name` looks like a misspelling of, or null.
+/// The name is lower-cased (ASCII) first, so `On_Message` counts; a name
+/// equal to a handler is no misspelling.
+fn misspelledHandler(name: []const u8) ?[]const u8 {
+    if (name.len > NAME_MAX) return null;
+    for (HANDLERS) |h| if (std.mem.eql(u8, name, h)) return null;
+    var buf: [NAME_MAX]u8 = undefined;
+    const lower = std.ascii.lowerString(&buf, name);
+    for (HANDLERS) |h| if (editDistance(lower, h) <= MISSPELL_EDITS) return h;
+    return null;
+}
+
+/// Optimal string alignment distance: the fewest inserts, deletes,
+/// substitutions and swaps of adjacent bytes that turn `a` into `b`. Both
+/// are at most `NAME_MAX` bytes.
+fn editDistance(a: []const u8, b: []const u8) usize {
+    std.debug.assert(a.len <= NAME_MAX and b.len <= NAME_MAX);
+    // `rows[i % 3]` holds row `i`: the distances from `a[0..i]` to each
+    // prefix of `b`. A swap looks back two rows, so three are kept.
+    var rows: [3][NAME_MAX + 1]usize = undefined;
+    for (0..b.len + 1) |j| rows[0][j] = j;
+    for (1..a.len + 1) |i| {
+        const prev = &rows[(i - 1) % 3];
+        const cur = &rows[i % 3];
+        cur[0] = i;
+        for (1..b.len + 1) |j| {
+            const cost: usize = @intFromBool(a[i - 1] != b[j - 1]);
+            var d = @min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+            if (i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1])
+                d = @min(d, rows[(i - 2) % 3][j - 2] + 1);
+            cur[j] = d;
+        }
+    }
+    return rows[a.len % 3][b.len];
+}
+
 /// Instruction hook — fires after 10M instructions per resume.
 fn hookCountLimit(lua: *Lua, _: ziglua.Event, _: *ziglua.DebugInfo) void {
     lua.raiseErrorStr("instruction limit exceeded", .{});
 }
 
 const INSTRUCTION_CAP: i32 = 10_000_000;
+
+/// Alignment of every block luaAlloc() hands to Lua: what malloc() promises.
+const lua_alignment = @alignOf(std.c.max_align_t);
+
+/// Serve Lua's allocation requests from the `std.mem.Allocator` that `ud`
+/// points to, by Lua's `lua_Alloc` contract: `nsize == 0` frees `ptr`, a
+/// null `ptr` asks for a new block of `nsize` bytes, and anything else
+/// resizes the block of `osize` bytes at `ptr`. init() creates the state
+/// through this function because ziglua's `Lua.init` passes Lua 5.5's
+/// `lua_newstate` a hash seed of 0; once ziglua can create a state with a
+/// caller's seed, this function goes. `ud` must be a `*std.mem.Allocator`
+/// allocated from the allocator it points to, because ziglua's
+/// `Lua.deinit` reads it back with `lua_getallocf` and destroys it there.
+fn luaAlloc(ud: ?*anyopaque, ptr: ?*anyopaque, osize: usize, nsize: usize) callconv(.c) ?*align(lua_alignment) anyopaque {
+    // Never null: the one state created with this function gets a non-null
+    // `ud`, and no code calls `lua_setallocf`.
+    const a: *std.mem.Allocator = @ptrCast(@alignCast(ud.?));
+    const old: ?[*]align(lua_alignment) u8 = @ptrCast(@alignCast(ptr));
+    if (nsize == 0) {
+        if (old) |p| a.free(p[0..osize]);
+        return null;
+    }
+    // A null return is how a `lua_Alloc` reports no memory: Lua collects
+    // garbage, retries, and then raises its memory error.
+    if (old) |p| {
+        const block = a.realloc(p[0..osize], nsize) catch return null;
+        return block.ptr;
+    }
+    const block = a.alignedAlloc(u8, .fromByteUnits(lua_alignment), nsize) catch return null;
+    return block.ptr;
+}
 
 // ---------------------------------------------------------------------------
 // LuaEngine
@@ -112,7 +255,19 @@ pub const LuaEngine = struct {
     /// Create a new Lua state with safe stdlib and the bot.* API registered.
     /// `ctx` must outlive this engine.
     pub fn init(allocator: std.mem.Allocator, ctx: *lua_api.ApiCtx) !LuaEngine {
-        const lua = try Lua.init(allocator);
+        // The seed randomizes Lua's string hashes, so that no one can
+        // compute colliding keys ahead of time. `ud` lives on the heap
+        // because the state keeps it until Lua.deinit() destroys it; a
+        // `*Lua` is the `lua_State` pointer under ziglua's type.
+        const ud = try allocator.create(std.mem.Allocator);
+        ud.* = allocator;
+        var seed: c_uint = undefined;
+        ctx.io.random(std.mem.asBytes(&seed));
+        const state = ziglua.c.lua_newstate(luaAlloc, ud, seed) orelse {
+            allocator.destroy(ud);
+            return error.OutOfMemory;
+        };
+        const lua: *Lua = @ptrCast(state);
         errdefer lua.deinit();
 
         // Open only the safe subset of the standard library.
@@ -151,24 +306,167 @@ pub const LuaEngine = struct {
         self.validation = mode;
     }
 
-    /// Load and execute a Lua file.  The file must define `on_message`.
-    /// Returns error.LuaError on syntax or runtime error (caller should log).
-    pub fn loadFile(self: *LuaEngine, path: [:0]const u8) !void {
-        self.lua.doFile(path) catch {
-            return error.LuaError;
-        };
+    /// Load and run the rules file's `bytes`; `path` names the file in the
+    /// chunk name (`"@<path>"`) and in check errors. The file must define
+    /// `on_message` and no function whose name is a misspelled handler
+    /// (checkHandlers()). The file's global assignments reach `_G` only when
+    /// the whole load succeeds (runChunk()). On any failure, returns
+    /// `error.LuaError` and leaves the error text in `diag`; the caller logs
+    /// it. An error raised while the chunk runs carries a stack traceback.
+    /// The chunk's return values are dropped, so the main stack top is the
+    /// same after the call as before it.
+    pub fn loadBuffer(self: *LuaEngine, bytes: []const u8, path: []const u8, diag: *LoadDiag) error{LuaError}!void {
+        const lua = self.lua;
+        const top = lua.getTop();
+        defer lua.setTop(top);
+        var name_buf: [std.fs.max_path_bytes + 2]u8 = undefined;
+        const name = std.mem.printSentinel(&name_buf, "@{s}", .{path}, 0) catch
+            return checkFailed(diag, "rules path too long: {s}", .{path});
+        // The value of `on_message` in `_G` before the run tells whether the
+        // file replaced it through `_G`. The read is raw, because rules may
+        // put an `__index` on `_G`.
+        lua.pushGlobalTable();
+        _ = lua.pushString("on_message");
+        _ = lua.getTableRaw(-2);
+        const old_on_message = lua.getTop();
+        // The engine calls luaL_loadbufferx() itself: ziglua's loadBuffer()
+        // treats every status but ok, syntax and memory as unreachable, and
+        // the parser returns `LUA_ERRRUN` for a chunk nested past its C-stack
+        // limit.
+        const src = skipPrefix(bytes);
+        try self.runChunk(ziglua.c.luaL_loadbufferx(@ptrCast(lua), src.ptr, src.len, name.ptr, "bt"), diag);
+        try self.checkHandlers(path, old_on_message, diag);
+        self.mergeStaging();
     }
 
-    /// Load and execute a Lua string, normalizing any syntax/runtime failure to
-    /// error.LuaError. Test-facing only: production loads rules from a file
-    /// (loadFile), and hot-reload re-reads the file — nothing loads rules from
-    /// memory. Retained (and `pub`) because the test suites across lua_engine.zig
-    /// and lua_api.zig rely on the error normalization; there is no production
-    /// caller.
-    pub fn loadString(self: *LuaEngine, src: [:0]const u8) !void {
-        self.lua.doString(src) catch {
-            return error.LuaError;
-        };
+    /// Drop what luaL_loadfilex() skips before it parses a file: a UTF-8
+    /// BOM, then a first line starting with `#` (a shebang). The newline
+    /// that ends that line stays, so line numbers in errors do not shift.
+    fn skipPrefix(bytes: []const u8) []const u8 {
+        var src = bytes;
+        if (std.mem.startsWith(u8, src, "\xEF\xBB\xBF")) src = src[3..];
+        if (src.len > 0 and src[0] == '#')
+            src = src[std.mem.findScalar(u8, src, '\n') orelse src.len ..];
+        return src;
+    }
+
+    /// Check the handlers a rules file defined; the staging table runChunk()
+    /// left is on top. The first failure fills `diag` and fails the load:
+    /// a function named like a misspelled handler, a handler name holding
+    /// something other than a function, or no `on_message` at all. The file
+    /// may define `on_message` by name (in the staging table) or through
+    /// `_G`; `old_on_message` is the stack index of the value `_G` held
+    /// before the run. The staging table is on top again on return.
+    fn checkHandlers(self: *LuaEngine, path: []const u8, old_on_message: i32, diag: *LoadDiag) error{LuaError}!void {
+        const lua = self.lua;
+        const staging = lua.getTop();
+        defer lua.setTop(staging);
+        lua.pushGlobalTable();
+        const globals = lua.getTop();
+
+        lua.pushNil();
+        while (lua.next(staging)) : (lua.pop(1)) {
+            // Reading a number key as a string would convert it in place and
+            // break next(), so only string keys are read.
+            if (lua.typeOf(-2) != .string or lua.typeOf(-1) != .function) continue;
+            const name = lua.toString(-2) catch unreachable;
+            if (misspelledHandler(name)) |h|
+                return checkFailed(diag, "{s}: {s} looks like a misspelled {s}", .{ path, name, h });
+        }
+
+        for (HANDLERS) |h| {
+            _ = lua.pushString(h);
+            const t = lua.getTableRaw(staging);
+            if (t != .nil and t != .function)
+                return checkFailed(diag, "{s}: {s} is a {s}, not a function", .{ path, h, lua.typeName(t) });
+            lua.pop(1);
+        }
+
+        _ = lua.pushString("on_message");
+        if (lua.getTableRaw(staging) == .function) return;
+        _ = lua.pushString("on_message");
+        if (lua.getTableRaw(globals) == .function and !lua.equalRaw(-1, old_on_message)) return;
+        return checkFailed(diag, "{s}: rules define no on_message function", .{path});
+    }
+
+    /// Load and run a Lua string through the same staging and merge as
+    /// loadBuffer(), without its handler checks, dropping the error text.
+    /// Test-facing only: production loads the rules file's bytes from the
+    /// published snapshot (loadBuffer()). It stays, and stays `pub`, because
+    /// the test suites in lua_engine.zig and lua_api.zig load snippets with
+    /// no `on_message`; no production code calls it.
+    pub fn loadString(self: *LuaEngine, src: [:0]const u8) error{LuaError}!void {
+        var diag: LoadDiag = .{};
+        const top = self.lua.getTop();
+        defer self.lua.setTop(top);
+        try self.runChunk(ziglua.c.luaL_loadstring(@ptrCast(self.lua), src.ptr), &diag);
+        self.mergeStaging();
+    }
+
+    /// Finish a load. When `load_status` is not `LUA_OK`, the error message is
+    /// on top of the stack and the load fails. Otherwise the chunk is on top:
+    /// it runs under `pcall` with loadMsgHandler(), with a staging table as
+    /// its `_ENV`, and its results are dropped. The staging table reads
+    /// through to `_G`, so global assignments land in it and `_G` is not
+    /// touched. Whatever the outcome, `_ENV` is then `_G` again, for the
+    /// chunk and every closure it created, since they share that upvalue. On
+    /// success the staging table is left on top for mergeStaging(). The
+    /// caller restores the stack top.
+    fn runChunk(self: *LuaEngine, load_status: c_int, diag: *LoadDiag) error{LuaError}!void {
+        if (load_status != ziglua.c.LUA_OK) return self.loadFailed(diag);
+        const lua = self.lua;
+        const chunk = lua.getTop();
+        lua.pushGlobalTable(); // taken from the registry: rules may reassign `_G`
+        const globals = lua.getTop();
+        lua.newTable();
+        const staging = lua.getTop();
+        lua.newTable();
+        lua.pushValue(globals);
+        lua.setField(-2, "__index");
+        lua.setMetatable(staging);
+
+        // A binary chunk may have no upvalue: it cannot reach globals, and
+        // runs unstaged.
+        lua.pushValue(staging);
+        if (lua.setUpvalue(chunk, 1)) |_| {} else |_| lua.pop(1);
+        lua.pushFunction(loadMsgHandler);
+        const handler = lua.getTop();
+        lua.pushValue(chunk);
+        const ran = lua.protectedCall(.{ .results = 0, .msg_handler = handler });
+        lua.pushValue(globals);
+        if (lua.setUpvalue(chunk, 1)) |_| {} else |_| lua.pop(1);
+        ran catch return self.loadFailed(diag); // the error is on top
+        lua.pushValue(staging);
+    }
+
+    /// Copy every key of the staging table on top of the stack into `_G`.
+    /// The copy is raw, so a `__newindex` the rules put on `_G` does not
+    /// fire. The caller restores the stack top.
+    fn mergeStaging(self: *LuaEngine) void {
+        const lua = self.lua;
+        const staging = lua.getTop();
+        lua.pushGlobalTable();
+        const globals = lua.getTop();
+        lua.pushNil();
+        while (lua.next(staging)) {
+            lua.pushValue(-2);
+            lua.pushValue(-2);
+            lua.setTableRaw(globals);
+            lua.pop(1);
+        }
+    }
+
+    /// Fill `diag` with a failed handler check.
+    fn checkFailed(diag: *LoadDiag, comptime fmt: []const u8, args: anytype) error{LuaError} {
+        var buf: [std.fs.max_path_bytes + 128]u8 = undefined;
+        diag.set(std.fmt.bufPrint(&buf, fmt, args) catch "rules handler check failed");
+        return error.LuaError;
+    }
+
+    /// Copy the error message on top of the stack into `diag`.
+    fn loadFailed(self: *LuaEngine, diag: *LoadDiag) error{LuaError} {
+        diag.set(self.lua.toString(-1) catch "(no error message)");
+        return error.LuaError;
     }
 
     /// Synchronous, non-coroutine-multiplexed convenience wrapper around
@@ -544,6 +842,7 @@ fn appendApiCalls(
 
 const testing = std.testing;
 const state_store = @import("state_store.zig");
+const tmpDbPath = @import("test_util.zig").tmpDbPath;
 
 /// Default test ApiCtx for `db`: 50 MB file cap, 1 MB JSON cap, testing allocator.
 fn testCtx(db: *state_store.StateStore) lua_api.ApiCtx {
@@ -617,6 +916,283 @@ test "a syntax error, a runtime error or an undecodable body leaves the engine u
     const actions2 = try engine.callOnMessage(testing.allocator, "{\"update_id\":5}");
     defer types.freeApiCalls(actions2, testing.allocator);
     try testing.expectEqual(@as(usize, 1), actions2.len);
+}
+
+/// Load `src` into `engine` through loadBuffer(), named rules.lua.
+fn loadRules(engine: *LuaEngine, src: []const u8, diag: *LoadDiag) !void {
+    return engine.loadBuffer(src, "rules.lua", diag);
+}
+
+/// Load `src` as rules.lua through loadBuffer() on a fresh engine, expect the
+/// load to fail, and leave the error text in `diag`.
+fn loadBufferFailure(src: []const u8, diag: *LoadDiag) !void {
+    var db = try state_store.StateStore.open(testing.allocator, ":memory:");
+    defer db.close();
+    var ctx = testCtx(&db);
+    var engine = try LuaEngine.init(testing.allocator, &ctx);
+    defer engine.deinit();
+    try testing.expectError(error.LuaError, loadRules(&engine, src, diag));
+}
+
+fn expectContains(haystack: []const u8, needle: []const u8) !void {
+    if (std.mem.find(u8, haystack, needle) == null) {
+        std.debug.print("expected \"{s}\" in: {s}\n", .{ needle, haystack });
+        return error.TestExpectedContains;
+    }
+}
+
+test "loadBuffer: a syntax error names the file, the line and the parser message" {
+    var diag: LoadDiag = .{};
+    try loadBufferFailure("x = = 1\n", &diag);
+    try expectContains(diag.text(), "rules.lua:1:");
+    try expectContains(diag.text(), "unexpected symbol near '='");
+}
+
+test "loadBuffer: a top-level runtime error carries its message and a traceback" {
+    var diag: LoadDiag = .{};
+    try loadBufferFailure("error(\"load-boom\")\n", &diag);
+    try expectContains(diag.text(), "load-boom");
+    try expectContains(diag.text(), "stack traceback");
+}
+
+test "loadBuffer: a non-string error object still yields text" {
+    var diag: LoadDiag = .{};
+    try loadBufferFailure("error({})\n", &diag);
+    try expectContains(diag.text(), "(error object is a table value)");
+}
+
+test "loadBuffer: an error object with __tostring yields its text" {
+    var diag: LoadDiag = .{};
+    try loadBufferFailure(
+        "error(setmetatable({}, { __tostring = function() return \"custom-err\" end }))\n",
+        &diag,
+    );
+    try expectContains(diag.text(), "custom-err");
+}
+
+test "loadBuffer: a file without on_message fails; a misspelled one names the handler" {
+    var diag: LoadDiag = .{};
+    try loadBufferFailure("x = 1\n", &diag);
+    try expectContains(diag.text(), "rules define no on_message function");
+    try loadBufferFailure("function on_mesage() end\n", &diag);
+    try expectContains(diag.text(), "on_mesage looks like a misspelled on_message");
+}
+
+test "loadBuffer: misspelled handlers next to a valid on_message, and non-function handlers, fail" {
+    const ok = "function on_message() end\n";
+    inline for (.{
+        .{ "on_shedule", "on_schedule" }, .{ "On_Schedule", "on_schedule" }, .{ "onschedule", "on_schedule" },
+        .{ "on_mesage", "on_message" },   .{ "onmessage", "on_message" },     .{ "On_Message", "on_message" },
+        .{ "on_mesasge", "on_message" },
+    }) |c| {
+        var diag: LoadDiag = .{};
+        try loadBufferFailure(ok ++ "function " ++ c[0] ++ "() end\n", &diag);
+        try expectContains(diag.text(), c[0] ++ " looks like a misspelled " ++ c[1]);
+    }
+    var diag: LoadDiag = .{};
+    try loadBufferFailure(ok ++ "on_schedule = 5\n", &diag);
+    try expectContains(diag.text(), "on_schedule is a number, not a function");
+    // A non-string key in the staging table is skipped, not converted.
+    try loadBufferFailure("_ENV[1] = function() end\n", &diag);
+    try expectContains(diag.text(), "rules define no on_message function");
+}
+
+test "loadBuffer: helpers named on_* load; _G.on_message loads; a failed check keeps the old rules" {
+    var db = try state_store.StateStore.open(testing.allocator, ":memory:");
+    defer db.close();
+    var ctx = testCtx(&db);
+    var engine = try LuaEngine.init(testing.allocator, &ctx);
+    defer engine.deinit();
+    var diag: LoadDiag = .{};
+
+    try loadRules(&engine,
+        \\function on_message() return 1 end
+        \\function on_start() end
+        \\function on_help() end
+    , &diag);
+    try engine.loadString("assert(on_message() == 1 and on_start and on_help)");
+
+    try loadRules(&engine, "_G.on_message = function() return 2 end\n", &diag);
+    try engine.loadString("assert(on_message() == 2)");
+
+    try testing.expectError(error.LuaError,
+        loadRules(&engine, "keep = 1\nfunction on_mesage() end\n", &diag));
+    try engine.loadString("assert(on_message() == 2); assert(keep == nil)");
+
+    // The old `on_message` in `_G` does not stand in for one the file lacks.
+    try testing.expectError(error.LuaError, loadRules(&engine, "keep = 1\n", &diag));
+    try expectContains(diag.text(), "rules define no on_message function");
+    try engine.loadString("assert(on_message() == 2); assert(keep == nil)");
+}
+
+test "loadBuffer: a chunk nested past the parser's C-stack limit fails with text" {
+    // The parser raises "C stack overflow", with no file position, as
+    // `LUA_ERRRUN` from luaL_loadfilex(): a status the load reports like any
+    // other.
+    const open: [300]u8 = @splat('(');
+    const close: [300]u8 = @splat(')');
+    const src = "x = " ++ open ++ "1" ++ close ++ "\n";
+    var diag: LoadDiag = .{};
+    try loadBufferFailure(src, &diag);
+    try expectContains(diag.text(), "C stack overflow");
+}
+
+test "loadBuffer: a BOM and a shebang line are skipped; line numbers hold" {
+    var db = try state_store.StateStore.open(testing.allocator, ":memory:");
+    defer db.close();
+    var ctx = testCtx(&db);
+    var engine = try LuaEngine.init(testing.allocator, &ctx);
+    defer engine.deinit();
+    var diag: LoadDiag = .{};
+
+    try loadRules(&engine, "\xEF\xBB\xBFfunction on_message() end\n", &diag);
+    try loadRules(&engine, "\xEF\xBB\xBF#!/usr/bin/lua\nfunction on_message() end\n", &diag);
+    try loadRules(&engine, "#!/usr/bin/lua\nfunction on_message() return 3 end\n", &diag);
+    try engine.loadString("assert(on_message() == 3)");
+
+    try loadBufferFailure("#!/usr/bin/lua\nfunction on_message() end\nx = = 1\n", &diag);
+    try expectContains(diag.text(), "rules.lua:3:");
+    try loadBufferFailure("#!/usr/bin/lua", &diag);
+    try expectContains(diag.text(), "rules define no on_message function");
+    try loadBufferFailure("\xEF\xBB\xBF", &diag);
+    try expectContains(diag.text(), "rules define no on_message function");
+}
+
+test "loadBuffer: the chunk is named after the path" {
+    var diag: LoadDiag = .{};
+    var db = try state_store.StateStore.open(testing.allocator, ":memory:");
+    defer db.close();
+    var ctx = testCtx(&db);
+    var engine = try LuaEngine.init(testing.allocator, &ctx);
+    defer engine.deinit();
+    try testing.expectError(error.LuaError, engine.loadBuffer("x = = 1\n", "dir/rules.lua", &diag));
+    try expectContains(diag.text(), "dir/rules.lua:1:");
+}
+
+test "loadBuffer: an over-long error message is cut and marked" {
+    var diag: LoadDiag = .{};
+    try loadBufferFailure("error(string.rep(\"x\", 4000))\n", &diag);
+    try testing.expectEqual(LOAD_DIAG_BYTES, diag.len);
+    try testing.expectStringEndsWith(diag.text(), " [truncated]");
+}
+
+test "LoadDiag cuts an over-long message on a UTF-8 character boundary" {
+    // One ASCII byte, then two-byte characters: the byte cut at
+    // `LOAD_DIAG_BYTES - TRUNCATED_MARK.len` falls inside a character.
+    var msg: [1201]u8 = undefined;
+    msg[0] = 'a';
+    var i: usize = 1;
+    while (i < msg.len) : (i += 2) @memcpy(msg[i..][0..2], "я");
+    var diag: LoadDiag = .{};
+    diag.set(&msg);
+    try testing.expect(std.unicode.utf8ValidateSlice(diag.text()));
+    try testing.expectStringEndsWith(diag.text(), " [truncated]");
+}
+
+test "loads leave the main stack top unchanged" {
+    var db = try state_store.StateStore.open(testing.allocator, ":memory:");
+    defer db.close();
+    var ctx = testCtx(&db);
+    var engine = try LuaEngine.init(testing.allocator, &ctx);
+    defer engine.deinit();
+    const top = engine.lua.getTop();
+    for (0..3) |_| {
+        var diag: LoadDiag = .{};
+        try engine.loadBuffer("function on_message() end\nlocal M = {}\nreturn M\n", "module.lua", &diag);
+        try testing.expectEqual(top, engine.lua.getTop());
+        try engine.loadString("return 1, 2, 3");
+        try testing.expectEqual(top, engine.lua.getTop());
+        try testing.expectError(error.LuaError, engine.loadString("error('x')"));
+        try testing.expectEqual(top, engine.lua.getTop());
+        try testing.expectError(error.LuaError, engine.loadBuffer("x = = 1\n", "rules.lua", &diag));
+        try testing.expectEqual(top, engine.lua.getTop());
+    }
+}
+
+test "a load that raises leaves every global it assigned unchanged" {
+    var db = try state_store.StateStore.open(testing.allocator, ":memory:");
+    defer db.close();
+    var ctx = testCtx(&db);
+    var engine = try LuaEngine.init(testing.allocator, &ctx);
+    defer engine.deinit();
+
+    try engine.loadString("a = 1; function on_message() return 'old' end");
+    try testing.expectError(error.LuaError, engine.loadString(
+        "a = 2; b = 3; function on_message() return 'new' end; error('half')"));
+    try engine.loadString("assert(a == 1); assert(b == nil); assert(on_message() == 'old')");
+}
+
+test "a top-level `x = nil` does not delete an old global" {
+    var db = try state_store.StateStore.open(testing.allocator, ":memory:");
+    defer db.close();
+    var ctx = testCtx(&db);
+    var engine = try LuaEngine.init(testing.allocator, &ctx);
+    defer engine.deinit();
+
+    try engine.loadString("x = 1");
+    try engine.loadString("x = nil");
+    try engine.loadString("assert(x == 1)");
+}
+
+test "functions defined by a load read and write _G afterwards" {
+    var db = try state_store.StateStore.open(testing.allocator, ":memory:");
+    defer db.close();
+    var ctx = testCtx(&db);
+    var engine = try LuaEngine.init(testing.allocator, &ctx);
+    defer engine.deinit();
+
+    // Closures share the chunk's `_ENV` upvalue, so resetting it reaches them.
+    try engine.loadString("function bump() hits = (hits or 0) + 1 end");
+    try engine.loadString("bump(); bump(); assert(rawget(_G, 'hits') == 2)");
+    // The reset also runs after a failed load: a function that escaped
+    // through `_G` writes its globals to `_G`, not to the dropped staging table.
+    try testing.expectError(error.LuaError, engine.loadString(
+        "_G.esc = function() esc_hits = 1 end; error('half')"));
+    try engine.loadString("esc(); assert(rawget(_G, 'esc_hits') == 1)");
+}
+
+test "the merge bypasses a __newindex the rules put on _G" {
+    var db = try state_store.StateStore.open(testing.allocator, ":memory:");
+    defer db.close();
+    var ctx = testCtx(&db);
+    var engine = try LuaEngine.init(testing.allocator, &ctx);
+    defer engine.deinit();
+
+    try engine.loadString("setmetatable(_G, { __newindex = function() error('strict') end })");
+    try engine.loadString("y = 5");
+    try engine.loadString("assert(rawget(_G, 'y') == 5)");
+}
+
+test "a load that reassigns _G does not break the next load" {
+    var db = try state_store.StateStore.open(testing.allocator, ":memory:");
+    defer db.close();
+    var ctx = testCtx(&db);
+    var engine = try LuaEngine.init(testing.allocator, &ctx);
+    defer engine.deinit();
+
+    // The engine takes `_G` from the registry, not from the global name.
+    try engine.loadString("_G = {}");
+    try engine.loadString("z = 7");
+    try engine.loadString("assert(z == 7)");
+}
+
+test "editDistance counts insert, delete, substitute and adjacent swap as one" {
+    try testing.expectEqual(@as(usize, 0), editDistance("on_message", "on_message"));
+    try testing.expectEqual(@as(usize, 1), editDistance("on_mesage", "on_message"));   // delete
+    try testing.expectEqual(@as(usize, 1), editDistance("on_messsage", "on_message")); // insert
+    try testing.expectEqual(@as(usize, 1), editDistance("on_massage", "on_message"));  // substitute
+    try testing.expectEqual(@as(usize, 1), editDistance("on_mesasge", "on_message"));  // swap
+    try testing.expectEqual(@as(usize, 5), editDistance("on_start", "on_message"));
+}
+
+test "misspelledHandler names the handler a near miss looks like" {
+    for ([_][]const u8{ "on_mesage", "onmessage", "On_Message", "on_mesasge" }) |n|
+        try testing.expectEqualStrings("on_message", misspelledHandler(n).?);
+    try testing.expectEqualStrings("on_schedule", misspelledHandler("on_shedule").?);
+    for ([_][]const u8{ "on_message", "on_schedule", "on_start", "on_help", "bump" }) |n|
+        try testing.expect(misspelledHandler(n) == null);
+    const long: [200]u8 = @splat('x');
+    try testing.expect(misspelledHandler(&long) == null);
 }
 
 // ---------------------------------------------------------------------------
@@ -881,5 +1457,92 @@ test "startHandler dispatches on_schedule with payload and id" {
             try testing.expect(std.mem.find(u8, actions[0].payload.json, "\"n\":5") != null);
         },
         else => return error.UnexpectedOutcome,
+    }
+}
+
+/// Copy into `buf` the keys "k1".."k64", inserted in that order into a fresh
+/// table, joined in the order `pairs` visits them. The order follows the
+/// state's string hashes, so it follows the state's seed.
+fn keyOrder(engine: *LuaEngine, buf: []u8) ![]const u8 {
+    try engine.loadString(
+        \\local t = {}
+        \\for i = 1, 64 do t["k" .. i] = true end
+        \\local keys = {}
+        \\for k in pairs(t) do keys[#keys + 1] = k end
+        \\order = table.concat(keys, ",")
+    );
+    _ = engine.lua.getGlobal("order");
+    defer engine.lua.pop(1);
+    const order = try engine.lua.toString(-1);
+    // The 64 keys join to 246 bytes; a longer string fails the slice's
+    // bounds check in a test build.
+    @memcpy(buf[0..order.len], order);
+    return buf[0..order.len];
+}
+
+test "init: two engines hash strings with different seeds" {
+    var db = try state_store.StateStore.open(testing.allocator, ":memory:");
+    defer db.close();
+    var ctx = testCtx(&db);
+    var e1 = try LuaEngine.init(testing.allocator, &ctx);
+    defer e1.deinit();
+    var e2 = try LuaEngine.init(testing.allocator, &ctx);
+    defer e2.deinit();
+
+    // The orders can match only if the two seeds are equal (2^-32) or 64
+    // keys hashed with different seeds land in the same slots, which is
+    // far less likely still.
+    var b1: [512]u8 = undefined;
+    var b2: [512]u8 = undefined;
+    try testing.expect(!std.mem.eql(u8, try keyOrder(&e1, &b1), try keyOrder(&e2, &b2)));
+}
+
+test "LUA_RELEASE is major.minor.release of the linked Lua" {
+    var db = try state_store.StateStore.open(testing.allocator, ":memory:");
+    defer db.close();
+    var ctx = testCtx(&db);
+    var engine = try LuaEngine.init(testing.allocator, &ctx);
+    defer engine.deinit();
+
+    // `_VERSION` is "Lua <major>.<minor>"; `LUA_RELEASE` extends it with
+    // ".<release>".
+    _ = engine.lua.getGlobal("_VERSION");
+    defer engine.lua.pop(1);
+    const v = try engine.lua.toString(-1);
+    try testing.expect(std.mem.startsWith(u8, v, "Lua "));
+    const major_minor = v["Lua ".len..];
+    try testing.expect(std.mem.startsWith(u8, LUA_RELEASE, major_minor));
+    try testing.expectEqual(@as(u8, '.'), LUA_RELEASE[major_minor.len]);
+    _ = try std.fmt.parseInt(u8, LUA_RELEASE[major_minor.len + 1 ..], 10);
+}
+
+test "init: an allocation failure in init returns OutOfMemory and leaks nothing" {
+    var db = try state_store.StateStore.open(testing.allocator, ":memory:");
+    defer db.close();
+    var ctx = testCtx(&db);
+    // Index 0 is the allocator copy Lua gets as its userdata; index 1 is the
+    // first block lua_newstate() asks for. A failure after it, in openBase()
+    // and on, raises with no panic handler set and aborts, so the loop stops
+    // here; the test below covers the rest of lua_newstate().
+    for ([_]usize{ 0, 1 }) |i| {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = i });
+        try testing.expectError(error.OutOfMemory, LuaEngine.init(failing.allocator(), &ctx));
+    }
+}
+
+test "luaAlloc: lua_newstate frees a partly built state when any block fails" {
+    // Fail the first block, then the second, and so on, until lua_newstate()
+    // gets every block it asks for. After each failure lua_newstate() must
+    // return null, having given back every block it took.
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = i });
+        const ud = try testing.allocator.create(std.mem.Allocator);
+        defer testing.allocator.destroy(ud);
+        ud.* = failing.allocator();
+        const state = ziglua.c.lua_newstate(luaAlloc, ud, 0) orelse continue;
+        ziglua.c.lua_close(state);
+        try testing.expect(i > 1);
+        break;
     }
 }

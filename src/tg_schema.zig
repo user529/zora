@@ -12,7 +12,6 @@
 //! algorithm is stable.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const ziglua = @import("ziglua");
 const watcher = @import("watcher.zig");
 
@@ -248,7 +247,7 @@ pub fn loadInitial(slot: *SchemaSlot, path: []const u8) void {
 // ---------------------------------------------------------------------------
 // Schema file watcher — re-parses SCHEMA_FILE on change and swaps the slot.
 // A parse failure increments `failures` and keeps the previous schema.
-// Reuses watcher.zig's kernel watchers.
+// Reuses watcher.zig's inotify watcher.
 // ---------------------------------------------------------------------------
 
 const SchemaWatchCtx = struct {
@@ -289,18 +288,11 @@ pub fn schemaWatcherThread(args: SchemaWatcherArgs) void {
     const owned_path = args.schema_file;
     defer args.allocator.free(owned_path);
     var ctx = SchemaWatchCtx{ .slot = args.slot, .path = owned_path };
-    const target = watcher.WatchTarget{
+    watcher.watchInotify(.{
         .path = owned_path,
         .context = &ctx,
         .on_write = onSchemaChange,
-    };
-    switch (builtin.target.os.tag) {
-        .linux => watcher.watchInotify(target),
-        .freebsd => watcher.watchKqueue(target),
-        // Linux and FreeBSD are the only supported targets; fail the build
-        // rather than ship a watcher that silently does nothing.
-        else => @compileError("schema watcher: unsupported OS (Linux and FreeBSD only)"),
-    }
+    });
 }
 
 // ---------------------------------------------------------------------------

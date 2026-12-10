@@ -51,7 +51,6 @@ pub const DispatcherArgs = struct {
     allocator: std.mem.Allocator,
     /// Runtime for the per-thread HTTP client, sleeps, and wall-clock reads.
     io: std.Io,
-    stop: *std.atomic.Value(bool),
     /// Per-worker result queues indexed by worker_id.
     /// Non-null only when tracked sends are expected; tests without them pass null.
     io_result_queues: ?[]*queue_mod.Queue(io_pool.IoResult) = null,
@@ -112,8 +111,10 @@ fn parkAt(dq: *delay.DelayQueue, ready: i64, call: types.ApiCall, args: Dispatch
 /// Dispatcher thread main loop.
 /// Creates one `std.http.Client` (and therefore one connection pool) per
 /// thread, giving each thread its own persistent connection to the API.
-/// Exits when `args.stop` is set (checked between calls) or when the queue is
-/// closed and empty.
+/// Exits once the queue is closed and empty, so close() at shutdown does not
+/// cut off calls still queued. A call diverted to the delay queue goes out
+/// only if its Retry-After window ends before the dispatchers exit; otherwise
+/// shutdown frees it unsent.
 pub fn dispatcherThread(args: DispatcherArgs) void {
     var client = std.http.Client{ .allocator = args.allocator, .io = args.io };
     defer client.deinit();
@@ -145,11 +146,9 @@ pub fn dispatcherThread(args: DispatcherArgs) void {
         .resp_buf = &resp_buf,
     };
 
-    while (!args.stop.load(.acquire)) {
-        // Park indefinitely until a call arrives or the queue is closed at
-        // shutdown, with no timeout, so an idle dispatcher consumes no CPU.
-        const call = args.queue.popBlocking() orelse break;
-
+    // popBlocking() waits with no timeout until a call arrives or the queue is
+    // closed and empty, so an idle dispatcher uses no CPU.
+    while (args.queue.popBlocking()) |call| {
         // If this chat is still inside a 429 window, hold the call instead of
         // sending it.
         if (divertIfBlocked(call, args)) continue;
@@ -509,6 +508,8 @@ fn pushTrackedErr(
 const testing = std.testing;
 
 const boundPort = @import("test_util.zig").boundPort;
+const waitAtLeast = @import("test_util.zig").waitAtLeast;
+const atomicCount = @import("test_util.zig").atomicCount;
 
 // The dispatcher does not build bodies or map method names — body
 // construction lives in lua_api.  Wire-level coverage is the MockServer
@@ -588,16 +589,6 @@ pub const MockServer = struct {
 
     pub fn baseUrl(self: *const MockServer, buf: []u8) []u8 {
         return std.fmt.bufPrint(buf, "http://127.0.0.2:{d}", .{boundPort(&self.server)}) catch unreachable;
-    }
-
-    pub fn waitForN(self: *MockServer, n: usize, timeout_ms: u64) bool {
-        const t0 = rt.nowMs(testing.io);
-        while (self.received.len() < n) {
-            if (@as(u64, @intCast(rt.nowMs(testing.io) - t0)) >= timeout_ms)
-                return false;
-            rt.sleepNs(testing.io, 5 * std.time.ns_per_ms);
-        }
-        return true;
     }
 };
 
@@ -751,13 +742,12 @@ fn parseHttpRequest(r: *std.Io.Reader, allocator: std.mem.Allocator) !?MockServe
     };
 }
 
-// Helper: build a stop flag + spawn one dispatcher thread pointing at a mock.
+// Helper: spawn one dispatcher thread pointing at a mock.
 //
-// Heap-allocated so that &self.queue and &self.stop remain valid after init()
-// returns.  A by-value return would copy the struct to the caller's stack and
-// invalidate the pointers passed to the spawned thread.
+// Heap-allocated so that `&self.queue` remains valid after init() returns. A
+// by-value return would copy the struct to the caller's stack and invalidate
+// the queue pointer passed to the spawned thread.
 const TestDispatcher = struct {
-    stop: std.atomic.Value(bool),
     queue: queue_mod.Queue(types.ApiCall),
     thread: std.Thread,
     allocator: std.mem.Allocator,
@@ -784,7 +774,6 @@ const TestDispatcher = struct {
         const self = try allocator.create(TestDispatcher);
         errdefer allocator.destroy(self);
         self.allocator = allocator;
-        self.stop = std.atomic.Value(bool).init(false);
         self.queue = try queue_mod.Queue(types.ApiCall).init(allocator, testing.io, 256);
         errdefer self.queue.deinit(allocator);
         const args = DispatcherArgs{
@@ -794,7 +783,6 @@ const TestDispatcher = struct {
             .api_base = api_base,
             .allocator = allocator,
             .io = testing.io,
-            .stop = &self.stop,
             .send_deadline_ms = opts.send_deadline_ms,
             .metrics = opts.metrics,
         };
@@ -803,8 +791,7 @@ const TestDispatcher = struct {
     }
 
     fn deinit(self: *TestDispatcher) void {
-        self.stop.store(true, .release);
-        self.queue.close(); // wake the parked dispatcher so it can observe stop
+        self.queue.close(); // the dispatcher drains the queue, then exits
         self.thread.join();
         self.queue.deinit(self.allocator);
         self.allocator.destroy(self);
@@ -978,7 +965,7 @@ test "json and multipart calls POST to /bot{token}/{method} with correct bodies"
             .payload = .{ .multipart = parts },
         });
 
-        try testing.expect(mock.waitForN(1, 2000));
+        try testing.expect(waitAtLeast(&mock.received, @TypeOf(mock.received).len, 1, 2000));
         var req = mock.received.pop();
         defer req.deinit();
 
@@ -1012,7 +999,7 @@ test "json and multipart calls POST to /bot{token}/{method} with correct bodies"
             .payload = .{ .json = try alloc.dupe(u8, "{\"chat_id\":1,\"text\":\"hi\"}") },
         });
 
-        try testing.expect(mock.waitForN(1, 2000));
+        try testing.expect(waitAtLeast(&mock.received, @TypeOf(mock.received).len, 1, 2000));
         var req = mock.received.pop();
         defer req.deinit();
         try testing.expectEqualStrings("/bottest-tok/editMessageText", req.path);
@@ -1035,7 +1022,7 @@ test "json and multipart calls POST to /bot{token}/{method} with correct bodies"
             .payload = .{ .multipart = parts },
         });
 
-        try testing.expect(mock.waitForN(1, 2000));
+        try testing.expect(waitAtLeast(&mock.received, @TypeOf(mock.received).len, 1, 2000));
         var req = mock.received.pop();
         defer req.deinit();
 
@@ -1112,7 +1099,6 @@ test "tracked_send_failures_total increments when message_id absent in response"
     defer rq.deinit(alloc);
     var rq_slice = [1]*queue_mod.Queue(io_pool.IoResult){&rq};
 
-    var stop = std.atomic.Value(bool).init(false);
     var dq = try queue_mod.Queue(types.ApiCall).init(alloc, testing.io, 16);
     defer dq.deinit(alloc);
 
@@ -1123,7 +1109,6 @@ test "tracked_send_failures_total increments when message_id absent in response"
         .api_base = api_base,
         .allocator = alloc,
         .io = testing.io,
-        .stop = &stop,
         .io_result_queues = &rq_slice,
         .metrics = &m,
     }});
@@ -1143,7 +1128,6 @@ test "tracked_send_failures_total increments when message_id absent in response"
     // failure counter must be exactly 1.
     try testing.expectEqual(@as(u64, 1), m.tracked_send_failures_total.load(.monotonic));
 
-    stop.store(true, .release);
     dq.close();
     disp_thread.join();
     srv_thread.join();
@@ -1159,7 +1143,6 @@ test "an oversize response is rejected and counted" {
     mock.force_big.store(1, .release); // first 200 carries an oversized body
 
     var m = metrics_mod.Metrics{};
-    var stop = std.atomic.Value(bool).init(false);
     var dq = try queue_mod.Queue(types.ApiCall).init(testing.allocator, testing.io, 16);
     defer dq.deinit(testing.allocator);
 
@@ -1171,9 +1154,12 @@ test "an oversize response is rejected and counted" {
         .api_base = mock.baseUrl(&url_buf),
         .allocator = testing.allocator,
         .io = testing.io,
-        .stop = &stop,
         .metrics = &m,
     }});
+    defer {
+        dq.close();
+        disp.join();
+    }
 
     try dq.push(.{
         .method = try testing.allocator.dupe(u8, "sendMessage"),
@@ -1181,26 +1167,15 @@ test "an oversize response is rejected and counted" {
     });
 
     // The request reaches the mock twice (reject → retry).
-    try testing.expect(mock.waitForN(2, 4000));
+    try testing.expect(waitAtLeast(&mock.received, @TypeOf(mock.received).len, 2, 4000));
     // And the oversize counter is incremented.
-    var waited: u64 = 0;
-    while (m.response_oversize_total.load(.monotonic) == 0 and waited < 4000) {
-        rt.sleepNs(testing.io, 20 * std.time.ns_per_ms);
-        waited += 20;
-    }
-    stop.store(true, .release);
-    dq.close();
-    disp.join();
-    while (dq.popTimeout(0)) |c| types.freeApiCall(c, testing.allocator);
-
-    try testing.expect(m.response_oversize_total.load(.monotonic) >= 1);
+    try testing.expect(waitAtLeast(&m.response_oversize_total, atomicCount, 1, 4000));
 }
 
 // Spins up: mock server + 1 dispatcher (with delay_q + blocked_until) + 1
 // requeue thread feeding the dispatcher's own queue. Heap-allocated so pointers
 // passed to threads stay valid.
 const ThrottleHarness = struct {
-    stop: std.atomic.Value(bool),
     queue: queue_mod.Queue(types.ApiCall),
     delay_q: delay.DelayQueue,
     blocked: delay.BlockedMap,
@@ -1212,7 +1187,6 @@ const ThrottleHarness = struct {
         const self = try allocator.create(ThrottleHarness);
         errdefer allocator.destroy(self);
         self.allocator = allocator;
-        self.stop = std.atomic.Value(bool).init(false);
         self.queue = try queue_mod.Queue(types.ApiCall).init(allocator, testing.io, 64);
         self.delay_q = delay.DelayQueue.init(allocator, testing.io, 64);
         self.blocked = delay.BlockedMap.init(allocator, testing.io);
@@ -1223,7 +1197,6 @@ const ThrottleHarness = struct {
             .api_base = api_base,
             .allocator = allocator,
             .io = testing.io,
-            .stop = &self.stop,
             .delay_q = &self.delay_q,
             .blocked_until = &self.blocked,
             .retry_after_default_ms = 1000,
@@ -1238,8 +1211,7 @@ const ThrottleHarness = struct {
     }
 
     fn deinit(self: *ThrottleHarness) void {
-        self.stop.store(true, .release);
-        self.queue.close(); // wake the parked dispatcher so it can observe stop
+        self.queue.close(); // the dispatcher drains the queue, then exits
         self.disp_t.join();
         self.delay_q.close();
         self.requeue_t.join();
@@ -1275,7 +1247,7 @@ test "429 parks the call and a blocked chat waits for the window" {
         defer h.deinit();
 
         try h.pushMsg(1);
-        try testing.expect(mock.waitForN(2, 4000));
+        try testing.expect(waitAtLeast(&mock.received, @TypeOf(mock.received).len, 2, 4000));
     }
     // While a chat is blocked, further messages to it are held back until the
     // window elapses, then all are delivered.
@@ -1300,7 +1272,7 @@ test "429 parks the call and a blocked chat waits for the window" {
         try testing.expectEqual(@as(usize, 1), mock.received.len());
 
         // After the window all three are delivered: 1 (429) + 3 (success) = 4 total.
-        try testing.expect(mock.waitForN(4, 4000));
+        try testing.expect(waitAtLeast(&mock.received, @TypeOf(mock.received).len, 4, 4000));
     }
 }
 
@@ -1336,22 +1308,16 @@ test "one retry on a fresh connection after a pause; api_calls and retries are c
         }.run, .{ &server, &accept_ms });
 
         var m = metrics_mod.Metrics{};
-        var stop = std.atomic.Value(bool).init(false);
         var dq = try queue_mod.Queue(types.ApiCall).init(testing.allocator, testing.io, 16);
         defer dq.deinit(testing.allocator);
         const disp = try std.Thread.spawn(.{}, dispatcherThread, .{DispatcherArgs{
             .id = 0, .queue = &dq, .bot_token = "TOK", .api_base = api_base,
-            .allocator = testing.allocator, .io = testing.io, .stop = &stop,
+            .allocator = testing.allocator, .io = testing.io,
             .metrics = &m,
         }});
 
         try pushCall(&dq, "sendMessage", "{\"chat_id\":1,\"text\":\"x\"}");
-        var waited: u64 = 0;
-        while (waited < 4_000 and m.api_calls[@backingInt(metrics_mod.CallOutcome.ok)].load(.monotonic) == 0) {
-            rt.sleepNs(testing.io, 20 * std.time.ns_per_ms);
-            waited += 20;
-        }
-        stop.store(true, .release);
+        _ = waitAtLeast(&m.api_calls[@backingInt(metrics_mod.CallOutcome.ok)], atomicCount, 1, 4_000);
         dq.close();
         disp.join();
         srv_thread.join();
@@ -1382,22 +1348,16 @@ test "one retry on a fresh connection after a pause; api_calls and retries are c
         }.run, .{&server});
 
         var m = metrics_mod.Metrics{};
-        var stop = std.atomic.Value(bool).init(false);
         var dq = try queue_mod.Queue(types.ApiCall).init(testing.allocator, testing.io, 16);
         defer dq.deinit(testing.allocator);
         const disp = try std.Thread.spawn(.{}, dispatcherThread, .{DispatcherArgs{
             .id = 0, .queue = &dq, .bot_token = "TOK", .api_base = api_base,
-            .allocator = testing.allocator, .io = testing.io, .stop = &stop,
+            .allocator = testing.allocator, .io = testing.io,
             .metrics = &m,
         }});
 
         try pushCall(&dq, "sendMessage", "{\"chat_id\":1,\"text\":\"x\"}");
-        var waited: u64 = 0;
-        while (waited < 4_000 and m.api_calls[@backingInt(metrics_mod.CallOutcome.failed)].load(.monotonic) == 0) {
-            rt.sleepNs(testing.io, 20 * std.time.ns_per_ms);
-            waited += 20;
-        }
-        stop.store(true, .release);
+        _ = waitAtLeast(&m.api_calls[@backingInt(metrics_mod.CallOutcome.failed)], atomicCount, 1, 4_000);
         dq.close();
         disp.join();
         srv_thread.join();

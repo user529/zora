@@ -758,9 +758,10 @@ test "JSON integer beyond i64 range pushes the literal as a string" {
     // as a Lua string rather than a truncated or overflowed number.
     const literal = "99999999999999999999";
     try jsonToLuaTable(lua, literal, testing.allocator);
-    // typeOf, not isNumber: Lua 5.4's isNumber coerces a numeric string, so it
-    // would report true even though the value is genuinely a string. The point
-    // is that the value was stored as a string literal, not a parsed number.
+    // typeOf(), not isNumber(): Lua's isNumber() coerces a numeric string,
+    // so it would report true even though the value is genuinely a string.
+    // The point is that the value was stored as a string literal, not a
+    // parsed number.
     try testing.expectEqual(ziglua.LuaType.string, lua.typeOf(-1));
     try testing.expectEqualStrings(literal, try lua.toString(-1));
     lua.pop(1);

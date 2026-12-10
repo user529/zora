@@ -1,7 +1,11 @@
 //! config.zig — load configuration from environment variables.
 //!
-//! Entry point:
+//! Public API:
 //!   loadFromMap(allocator, env)  — reads from a caller-supplied environment map.
+//!   encryptionKey(env)           — the state passphrase, null when unset or
+//!                                  empty; zora-migrate (migrate.zig) uses it.
+//!   JSON_MAX_BYTES_DEFAULT       — the default of `JSON_MAX_BYTES`, which
+//!                                  zora-check (check.zig) uses as is.
 //!
 //! The caller owns the environment map. The process entry point obtains it from
 //! the runtime (`std.process.Init.environ_map`); tests build one by hand. Zig
@@ -24,9 +28,23 @@ pub const ConfigError = error{
     OutOfMemory,
 };
 
+/// Default of `JSON_MAX_BYTES`: the largest `json.decode` input and
+/// `json.encode` output in Lua, 1 MiB.
+pub const JSON_MAX_BYTES_DEFAULT: usize = 1 << 20;
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+
+/// The passphrase in `STATE_ENCRYPTION_KEY`, or null when the variable is
+/// unset or empty. An empty value counts as unset: an operator who writes
+/// `STATE_ENCRYPTION_KEY=` means encryption off, not an empty passphrase.
+/// The server and zora-migrate both read the key here, so they agree on the
+/// mode. The returned slice borrows from `env`.
+pub fn encryptionKey(env: std.process.Environ.Map) ?[]const u8 {
+    const key = env.get("STATE_ENCRYPTION_KEY") orelse return null;
+    return if (key.len == 0) null else key;
+}
 
 /// Load config from an explicit environment map. It duplicates string fields
 /// from `env` values; `allocator` owns them.
@@ -54,9 +72,9 @@ pub fn loadFromMap(allocator: std.mem.Allocator, env: std.process.Environ.Map) C
         return error.OutOfMemory;
     errdefer allocator.free(db_path);
 
-    // Optional: STATE_ENCRYPTION_KEY (passphrase). Presence enables encrypted
-    // state-at-rest; absence keeps the database plaintext.
-    const state_encryption_key: ?[]const u8 = if (env.get("STATE_ENCRYPTION_KEY")) |v|
+    // Optional: STATE_ENCRYPTION_KEY (passphrase). A non-empty value enables
+    // encrypted state-at-rest; unset or empty keeps the database plaintext.
+    const state_encryption_key: ?[]const u8 = if (encryptionKey(env)) |v|
         (allocator.dupe(u8, v) catch return error.OutOfMemory)
     else
         null;
@@ -95,7 +113,7 @@ pub fn loadFromMap(allocator: std.mem.Allocator, env: std.process.Environ.Map) C
     const webhook_pool_threads = try parseUint(u8, env, "WEBHOOK_POOL_THREADS", cpuScaledThreads(1));
 
     // Optional: JSON_MAX_BYTES (1 MB default — max size for json.decode/encode in Lua)
-    const json_max_bytes = try parseUint(usize, env, "JSON_MAX_BYTES", 1048576);
+    const json_max_bytes = try parseUint(usize, env, "JSON_MAX_BYTES", JSON_MAX_BYTES_DEFAULT);
 
     // Optional: IO_POOL_THREADS / IO_QUEUE_CAPACITY / IO_JOB_TIMEOUT_MS / PROC_MAX_OUTPUT_BYTES
     // IO_POOL_THREADS kept flat (not cpu-scaled): this pool also spawns
@@ -520,6 +538,19 @@ test "WORKER_THREADS trims whitespace and accepts the minimum of 2" {
         defer deinit(cfg, testing.allocator);
         try testing.expectEqual(@as(u32, 2), cfg.worker_threads);
     }
+}
+
+test "an empty STATE_ENCRYPTION_KEY leaves encryption off" {
+    var env = try makeEnv(testing.allocator, &.{
+        .{ "BOT_TOKEN", "tok" }, .{ "WEBHOOK_SECRET", "sec" },
+        .{ "STATE_ENCRYPTION_KEY", "" },
+    });
+    defer env.deinit();
+    const cfg = try loadFromMap(testing.allocator, env);
+    defer deinit(cfg, testing.allocator);
+    try testing.expectEqual(@as(?[]const u8, null), cfg.state_encryption_key);
+    // zora-migrate reads the key through the same function.
+    try testing.expectEqual(@as(?[]const u8, null), encryptionKey(env));
 }
 
 test "missing a required field returns MissingRequiredField" {

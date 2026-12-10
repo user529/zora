@@ -1,11 +1,12 @@
 # Zora — User Manual
 
 Zora is a Telegram bot server that processes incoming updates using rules
-written in Lua 5.4. It hot-reloads rules without restarting the process.
+written in Lua 5.5. It hot-reloads rules without restarting the process.
 
 Zora is in beta. The features in this manual work as described. Some
 interfaces may still change; the `schema` and `rules_api` version numbers in
-the startup log mark the current contracts.
+the startup log mark the current contracts. [CHANGELOG.md](CHANGELOG.md)
+lists what each release changes and what to check before you upgrade.
 
 ---
 
@@ -17,14 +18,13 @@ the startup log mark the current contracts.
 4. [Registering the Webhook](#registering-the-webhook)
 5. [Running](#running)
 6. [Writing Rules](#writing-rules)
-7. [Async Rules (RULES_API v1)](#async-rules-rules_api-v1)
-8. [Hot-Reload](#hot-reload)
-9. [State Management](#state-management)
-10. [Database](#database)
-11. [Encrypting State at Rest](#encrypting-state-at-rest)
-12. [Migrating an Existing Database to v2](#migrating-an-existing-database-to-v2)
-13. [Metrics](#metrics)
-14. [Deployment Notes](#deployment-notes)
+7. [Hot-Reload](#hot-reload)
+8. [Checking a Rules File](#checking-a-rules-file)
+9. [Database](#database)
+10. [Encrypting State at Rest](#encrypting-state-at-rest)
+11. [Migrating an Existing Database to v2](#migrating-an-existing-database-to-v2)
+12. [Metrics](#metrics)
+13. [Deployment Notes](#deployment-notes)
 
 ---
 
@@ -34,13 +34,17 @@ the startup log mark the current contracts.
 |---|---|
 | Zig | 0.17.0 |
 | Linux | x86_64, kernel ≥ 5.10 (inotify) |
-| FreeBSD | x86_64, 14+ (kqueue) |
+| FreeBSD | x86_64, 15.0+ (inotify) |
 
-No other runtime dependencies. The build compiles SQLite and Lua 5.4 into
+FreeBSD added inotify(2) in 15.0, and zora uses it on both systems. A binary
+built for FreeBSD 15 does not start on FreeBSD 14: the dynamic linker cannot
+find the `inotify_*` symbols.
+
+No other runtime dependencies. The build compiles SQLite and Lua 5.5 into
 the binary.
 
 The first build needs network access. It fetches the `ziglua` package from
-`github.com`, the Lua 5.4 source from `www.lua.org`, and the `translate-c`
+`github.com`, the Lua 5.5 source from `www.lua.org`, and the `translate-c`
 package, with its `aro` dependency, from `codeberg.org`. Zig stores them in
 its package cache, and later builds run offline.
 
@@ -64,14 +68,21 @@ zig build
 # Production build
 zig build -Doptimize=fast
 
-# Cross-compile for FreeBSD from Linux
-zig build -Dtarget=x86_64-freebsd -Doptimize=fast
+# Cross-compile for FreeBSD 15 from Linux
+zig build -Dtarget=x86_64-freebsd.15.0 -Doptimize=fast
 
 # Run unit tests
 zig build test
 ```
 
-The resulting binary is `zig-out/bin/zora`.
+The build produces `zig-out/bin/zora` and two tools next to it:
+`zora-migrate` (see [Migrating an Existing Database to
+v2](#migrating-an-existing-database-to-v2)) and `zora-check` (see [Checking
+a Rules File](#checking-a-rules-file)).
+
+The FreeBSD target needs the `.15.0` suffix. Plain `x86_64-freebsd` means
+FreeBSD 14.0, which has no inotify, and the build stops with an error that
+names the target to use.
 
 ### CPU target
 
@@ -110,7 +121,7 @@ through the process: `[bot]`, `[server]`, `[worker]`, `[io]`, `[dispatcher]`,
 | `BOT_API_BASE` | `https://api.telegram.org` | no | Override the Telegram API base URL (useful for testing with a local mock) |
 | `RULES_FILE` | `rules/rules.lua` | no | Path to the Lua rules file |
 | `DB_PATH` | `state.db` | no | Path to the SQLite database file |
-| `STATE_ENCRYPTION_KEY` | — | no | Passphrase for [state-at-rest encryption](#encrypting-state-at-rest). When set, zora encrypts every stored payload; when unset, the database stays plaintext |
+| `STATE_ENCRYPTION_KEY` | — | no | Passphrase for [state-at-rest encryption](#encrypting-state-at-rest). When set to a non-empty value, zora encrypts every stored payload; when unset or empty, the database stays plaintext |
 | `SCHEMA_FILE` | `schema/botapi.json` | no | Path to the vendored Telegram Bot API schema used for outgoing-call validation |
 | `API_VALIDATION` | `warn` | no | Outgoing-call validation mode: `off` (disabled), `warn` (log but send), `strict` (drop invalid calls) |
 | `METRICS_LOG` | `false` | no | **Deprecated.** Set to `true` to emit a counter snapshot to the log every 60 seconds. The snapshot is frozen at an older counter set. Scrape [`METRICS_ADDR`](#metrics) instead |
@@ -231,15 +242,36 @@ BOT_TOKEN="..." WEBHOOK_SECRET="..." nohup ./zora-run.sh &
 kill -TERM $PID
 ```
 
-On `SIGTERM` or `SIGINT`, zora drains in-flight work and exits cleanly.
+On `SIGTERM` or `SIGINT`, zora drains in-flight work and exits with status 0.
+The steps run in this order:
+
+1. The webhook server stops accepting connections.
+2. Each worker stops taking new updates and finishes its parked handlers. A
+   handler waiting on `bot.http_request`, `bot.exec` or `bot.shell` resumes
+   when its I/O completes or reaches `IO_JOB_TIMEOUT_MS`.
+   `WORKFLOW_DEADLINE_MS` still reaps a handler that runs too long.
+3. The dispatchers send every call left in their queue, including the calls
+   the handlers emitted in step 2, and then exit.
+
+Shutdown does not deliver everything:
+
+- An update that the server accepted but no worker started is dropped. The
+  server has already answered `200`, so Telegram does not send it again.
+- A call held after a `429` is sent only if its `Retry-After` window ends
+  before the dispatchers exit. Otherwise zora drops it.
+- zora sets no overall time limit on shutdown. Each send attempt times out
+  after 30 s and is retried once, so with many queued calls and an
+  unreachable API the drain can outlast the service manager's stop timeout
+  (systemd `TimeoutStopSec`, 90 s by default). The service manager then
+  kills the process, and the calls still queued are lost.
 
 ### Startup log
 
 ```
-info(main): zora starting (branch=dev release=2 schema=2 rules_api=1 api_validation=warn enc=off)
+info(main): zora starting (branch=dev release=2 schema=2 rules_api=1 lua=5.5.1 api_validation=warn enc=off rules_hash=sha256:4f1c2a9e7b0d)
 ```
 
-The banner prints six identifiers:
+The banner prints eight identifiers:
 
 | Field | Meaning |
 |---|---|
@@ -247,8 +279,10 @@ The banner prints six identifiers:
 | `release` | Monotonic build counter |
 | `schema` | SQLite schema contract version |
 | `rules_api` | Lua `bot.*` API contract version |
+| `lua` | Lua release built into the binary (`major.minor.release`) |
 | `api_validation` | Active outgoing-call validation mode (`off`, `warn`, or `strict`) |
 | `enc` | Whether state-at-rest encryption is on (`on`) or off (`off`) |
+| `rules_hash` | First 12 hex characters of the SHA-256 of the rules file read at startup, the prefix `sha256sum` prints; `none` when the file could not be read |
 
 ### Effective configuration dump
 
@@ -280,293 +314,20 @@ is safe to leave in a log. Zora prints every other value in full.
 
 ## Writing Rules
 
-Create (or edit) the file pointed to by `RULES_FILE`. It must define a global
-function `on_message`.
-
-### Function signature
-
-```lua
----@param update table  Decoded Telegram Update object
----@return table        Usually {}; outgoing calls are emitted with tg.*
-function on_message(update)
-    -- ...
-    tg.sendMessage{ chat_id = 123456789, text = "Hello" }
-    return {}
-end
-```
-
-`update` mirrors the [Telegram Update object](https://core.telegram.org/bots/api#update)
-decoded directly from JSON into a Lua table. Fields not present in the
-incoming JSON are `nil`.
-
-### Scheduler handler
-
-The `on_schedule` handler is optional. If defined, it fires when a scheduled
-task's delay expires:
-
-```lua
----@param payload table  The payload object passed to bot.schedule_at or bot.schedule_after
----@param id      integer The schedule row id (for dedup/cancellation via bot.unschedule)
----@return table         Usually {}; outgoing calls are emitted with tg.*
-function on_schedule(payload, id)
-    -- ...
-    return {}
-end
-```
-
-**At-least-once delivery:** If the process crashes between firing this handler
-and completing the task, the same `id` may fire again after the process
-restarts. Keep all side effects idempotent — for example, use a unique key
-(like `message_id` from Telegram) instead of a counter. Any external service
-the handler contacts must also handle duplicate requests gracefully.
-
-### Outgoing calls
-
-A handler sends Telegram API calls by emitting them. `tg.<method>{params}`
-emits one call and is shorthand for
-`bot.emit{ method = "<method>", params = {params} }`. Any Bot API method works;
-zora checks each call against the vendored schema as `API_VALIDATION` sets.
-
-```lua
--- Send a plain text message
-tg.sendMessage{ chat_id = 123456789, text = "Hello!" }
-
--- Send a message with parse mode
-tg.sendMessage{ chat_id = 123456789, text = "<b>Bold</b>", parse_mode = "HTML" }
-
--- Answer an inline keyboard callback query
-tg.answerCallbackQuery{ callback_query_id = update.callback_query.id, text = "Done" }
-
--- Delete a message
-tg.deleteMessage{ chat_id = 123456789, message_id = 42 }
-
--- The first call again, through bot.emit
-bot.emit{ method = "sendMessage", params = { chat_id = 123456789, text = "Hello!" } }
-```
-
-A handler may also return an array of call tables, each shaped
-`{ method = "...", params = {...} }`. Zora sends the emitted calls first, in
-emit order, then the returned ones.
-
-Zora sends the calls after the handler finishes. A yield (see
-[Async Rules](#async-rules-rules_api-v1)) does not send them early. If the
-handler raises an error or is reaped at its deadline, zora sends none of its
-calls.
-
-### File uploads
-
-A parameter whose value is a file table turns the call into a multipart upload:
-
-```lua
--- Read the file from disk
-tg.sendPhoto{ chat_id = chat_id, photo = { __file = "/srv/zora/cat.jpg" } }
-
--- Send bytes held in Lua; `filename` is required
-tg.sendDocument{ chat_id = chat_id,
-                 document = { __file_bytes = csv, filename = "report.csv" } }
-```
-
-A file may be up to 50 MB, the Telegram limit for bot uploads. Zora logs and
-drops a call with a larger file, an unreadable `__file` path, or a
-`__file_bytes` table without `filename`.
-
-### `bot.*` API
-
-These functions are available inside `on_message` and `on_schedule`:
-
-```lua
--- Per-user state (persisted in SQLite, keyed by Telegram user_id)
-local state = bot.get_user_state(user_id)   -- returns table (empty on first call)
-bot.set_user_state(user_id, state)          -- persists the table
-
--- Per-chat state (keyed by Telegram chat_id)
-local state = bot.get_chat_state(chat_id)
-bot.set_chat_state(chat_id, state)
-
--- Global key-value store (string → string)
-local val = bot.get_global("key")           -- returns string or nil
-bot.set_global("key", "value")
-
--- Logging (level: "info" | "warn" | "error")
-bot.log("info", "processing user " .. user_id)
-
--- Fire-and-forget outgoing call (collected ahead of the return list)
-bot.emit{ method = "sendMessage", params = { chat_id = ..., text = "..." } }
--- Shorthand: tg.<method>{params} ≡ bot.emit{ method="<method>", params=params }
-tg.sendMessage{ chat_id = ..., text = "..." }
-
--- Scheduler: schedule a task to fire at a specific Unix timestamp (milliseconds)
--- Returns the schedule row id (an integer)
-local id = bot.schedule_at{ at_ms = 1234567890123, payload = { ... } }
-
--- Scheduler: schedule a task to fire after N seconds from now (N >= 0;
--- a negative or non-finite N raises a Lua error)
--- Returns the schedule row id
-local id = bot.schedule_after{ seconds = 60, payload = { ... } }
-
--- Scheduler: get the current time in milliseconds since Unix epoch
-local now_ms = bot.now_ms()
-
--- Scheduler: cancel a scheduled task by row id (returns true if cancelled, false if not found)
-local ok = bot.unschedule(id)
-```
-
-**API version guard** (optional):
-```lua
-assert(bot.rules_api_version == 1,
-       "rules.lua requires rules_api_version 1, got " .. tostring(bot.rules_api_version))
-```
-
-### Available stdlib
-
-The following Lua standard libraries are available: `base`, `math`, `string`,
-`table`, `utf8`.
-
-The following are **disabled** for security: `io`, `os`, `package`, `debug`,
-`coroutine`, `require`, `dofile`, `loadfile`.
-
-### Execution limits
-
-A handler may run at most 10 million Lua instructions between two yields; deep
-recursion overflows the Lua stack. Either stops runaway loops and recursion. The
-handler then fails like any Lua error: the worker logs a warning, sends none of
-the handler's calls, rolls back the state writes of the running part, and
-continues with the next update.
-
-Zora limits state values to **64 KB** serialised and **8 levels** of table
-nesting. A write that exceeds a limit raises a Lua error, and the stored value
-stays as it was.
-
-### Example rules file
-
-```lua
-function on_message(update)
-    local msg = update.message
-    if not msg or not msg.from then return {} end
-
-    local user_id = msg.from.id
-    local chat_id = msg.chat.id
-    local text    = msg.text or ""
-
-    local state = bot.get_user_state(user_id)
-    state.count = (state.count or 0) + 1
-
-    local total = tonumber(bot.get_global("total") or "0") + 1
-    bot.set_global("total", tostring(total))
-
-    if text == "/start" then
-        state.step = "started"
-        tg.sendMessage{ chat_id = chat_id,
-                        text = "Welcome! You are message #" .. total }
-
-    elseif text == "/stats" then
-        tg.sendMessage{ chat_id = chat_id,
-                        text = string.format("Your messages: %d | Total: %d",
-                                  state.count, total) }
-
-    else
-        tg.sendMessage{ chat_id = chat_id, text = "Echo: " .. text }
-    end
-
-    bot.set_user_state(user_id, state)
-    return {}
-end
-```
-
-> **A fuller, annotated example** ships at `rules/rules-demo.lua`. It exercises
-> the full rule API in one self-contained file — a command-dispatch router with `/start`,
-> `/help`, `/stats`, `/menu` (inline keyboard), inline-button callbacks
-> (`answerCallbackQuery` + `editMessageText`), and an async `/ping` that uses a
-> tracked `bot.send_message` and then edits the message. It uses the `tg.*`
-> shorthand throughout and documents `http_request`, `exec`, `shell`, and file
-> upload in comments. It contacts no external service, so it is safe to point
-> `RULES_FILE` at while exploring.
-
----
-
-## Async Rules (RULES_API v1)
-
-Lua rules can perform blocking I/O without blocking any worker thread. When a
-rule calls a yielding function, the worker parks the coroutine and immediately
-picks up the next update. The coroutine resumes when the I/O completes.
-
-### Yielding functions (park the coroutine, return when I/O completes)
-
-```lua
--- HTTP request; returns { status: integer, body: string, headers: table }
--- `headers` in the request is an optional map of name → value (both strings).
--- A transport error returns status = 0 with an empty headers table, so the
--- result is always safe to index.
-local resp = bot.http_request{
-    method  = "GET",
-    url     = "https://example.com/api",
-    headers = { Authorization = "Bearer " .. token, Accept = "application/json" },
-    body    = "",
-}
--- The response headers table keeps each name in the server's original casing.
--- Indexing is case-insensitive, so all three reads return the same value:
-local ctype = resp.headers["content-type"]   -- or ["Content-Type"], ["CONTENT-TYPE"]
--- pairs() iterates the original casing.
-for name, value in pairs(resp.headers) do bot.log("info", name .. ": " .. value) end
-
--- Run a subprocess by argv (no shell — safe for untrusted input)
--- `domain` comes from the user, but `bot.exec` passes it as a single argv
--- element, so there is no shell to inject into.
-local r = bot.exec{ argv = { "dig", "+short", domain } }
--- r.exit_code: integer, r.stdout: string
-
--- Run a shell command (use bot.shell_quote for untrusted parts)
-local r = bot.shell{ command = "echo hello" }
-
--- Send a message and get back the message_id (tracked send). `opts` adds
--- further sendMessage parameters. A failed send raises a Lua error.
-local mid = bot.send_message{ chat_id = chat_id, text = "🔍 searching…",
-                              opts = { parse_mode = "HTML" } }
-```
-
-### Fire-and-forget (does not park the coroutine)
-
-```lua
-bot.emit{ method = "sendMessage", params = { chat_id = id, text = "hi" } }
-```
-
-### Helpers
-
-```lua
-json.decode(str)      -- returns table; raises Lua error if input > JSON_MAX_BYTES or invalid JSON
-json.encode(table)    -- returns string; raises Lua error if output > JSON_MAX_BYTES
-
-bot.url_encode(str)   -- RFC 3986 percent-encoding; returns string
-bot.shell_quote(str)  -- safe quoting for sh -c command strings; returns string
-```
-
-### Resource limits
-
-Two limits bound coroutines:
-
-- `WORKER_MAX_INFLIGHT` — if this many coroutines are already parked, the
-  worker stops accepting new updates until a slot frees.
-- `WORKFLOW_DEADLINE_MS` — the worker reaps coroutines running longer than
-  this, discarding the coroutine and its unsent calls and freeing the slot. Set
-  it to the maximum acceptable round-trip time for the slowest I/O operation a
-  rule might perform.
-
-### State writes across a yield
-
-Each part of a handler between yields commits as one transaction: the part
-before the first yielding call, and each part after a resume. State written
-before a yield is saved once the coroutine parks, and a later error does not
-roll it back. A read-modify-write that spans a yield (read state, call out,
-write state) is therefore not atomic. Change state within one part, or keep the
-change idempotent. Zora never holds a transaction across a yield, because that
-would block every other writer for the length of the network call.
+The rules file is a Lua 5.5 script that defines `on_message` and, when it uses
+the scheduler, `on_schedule`. [RULES_API.md](RULES_API.md) covers writing it:
+the handlers, the `bot.*` API, async I/O, reloads, state and delivery. Check a
+file before installing it with `zora-check` (see
+[Checking a Rules File](#checking-a-rules-file)).
 
 ---
 
 ## Hot-Reload
 
-Zora watches `RULES_FILE` for changes using kernel APIs (inotify on Linux,
-kqueue on FreeBSD). No polling, no restart required.
+Zora watches the directory that holds `RULES_FILE` with inotify, on Linux and
+on FreeBSD 15. It reacts only to events for the rules file's name, so an edit
+in place, a rename into place, and a delete followed by a new file are all
+seen. No polling, no restart required.
 
 **How to update rules:**
 
@@ -580,60 +341,154 @@ vim rules/rules.lua
 
 **What happens on change:**
 
-1. The watcher thread detects the change and increments an atomic reload
-   counter. The watcher does not parse or validate the file.
-2. Each worker compares the counter to its own copy before it handles the
-   next update. When the counter is ahead, the worker reloads its own Lua
-   state from the file and advances its copy.
-3. If the new file fails to load (syntax or load error), the worker logs
-   `worker N: reload failed` at `WARN` level and keeps the `on_message` it
-   already had. The counter copy still advances, so a broken file is not
-   retried until the file changes again.
-4. If the rules file is deleted, the workers keep their current rules. On Linux
-   the watcher also logs a warning.
+1. The watcher thread reads the file whole, computes its SHA-256 and
+   publishes the bytes as a new version, a *snapshot*:
+   `rules.lua changed: v1 sha256:4f1c2a9e7b0d -> v2 sha256:9a03e1d2c4b8 — workers will reload`
+   at `INFO` level. The watcher does not parse or validate the file.
+   - A file with the same bytes as the current snapshot publishes nothing:
+     `rules.lua unchanged (v2 sha256:9a03e1d2c4b8) — no reload`. Saving a
+     file without changes does not reload the rules.
+   - A file larger than 1 MiB, or one the watcher cannot read, publishes
+     nothing either. The watcher logs
+     `rules file '<path>' is over 1 MiB — keeping v2 sha256:9a03e1d2c4b8` or
+     `rules file '<path>': <error> — keeping …` at `WARN` level.
+
+   The version counts snapshots since the process started: the file read at
+   startup is v1. The hash names the content and does not depend on the
+   process: `sha256sum rules.lua` prints the same first 12 characters.
+2. Each worker compares the snapshot version to the last one it saw before
+   it handles the next update. When the snapshot is ahead, the worker copies
+   its bytes and reloads its own Lua state from the copy, not from the file
+   on disk. All workers that load version N load the same bytes, even when
+   the file has changed again since.
+3. If the new file fails to load, the worker logs
+   `worker N: reload failed v2 sha256:9a03e1d2c4b8 -> v3 sha256:c0ffee123456, keeping v2: <cause>`
+   at `WARN` level and keeps the rules it already had: nothing the file
+   assigned takes effect. The line names the version the worker runs, the
+   version it tried, and the version it keeps. The cause is the Lua
+   error message: the file, line and parser message for a syntax error, or
+   the message and a stack traceback for an error raised while the file
+   runs. A file that runs to the end still fails when its handlers are
+   wrong, and the cause names the handler:
+   - it defines no `on_message`: `rules.lua: rules define no on_message function`;
+   - it defines a global function whose name differs from `on_message` or
+     `on_schedule` but is at most two edits away (insert, delete, change or
+     swap of adjacent letters; case ignored):
+     `rules.lua: on_shedule looks like a misspelled on_schedule`;
+   - it assigns a handler name something other than a function:
+     `rules.lua: on_schedule is a number, not a function`.
+
+   A cause longer than 1 KiB is cut and ends with `[truncated]`. Each worker
+   logs its own line.
+   The worker logs
+   `worker N: reloaded rules v2 sha256:9a03e1d2c4b8 -> v4 sha256:7d41b0e9a2f3`
+   at `INFO` only when the load succeeds. Its left side is the last version
+   that loaded, so after failed versions it still names the rules the worker
+   ran until then. A failed version still counts as seen, so a broken file
+   is not retried until the file changes again.
+4. If the rules file is deleted or renamed away, the workers keep their current
+   rules and the watcher logs a warning. A new file under the same name counts
+   as a change.
 
 Each worker reloads on its own, so during a reload some workers may run the
-new rules for a short window while others still run the old ones.
+new rules for a short window while others still run the old ones. The
+version and hash in each worker's log line show which rules it runs.
 
-**Caveats:** A worker reloads into its existing Lua state. A syntax error in
-the new file leaves the previously loaded `on_message` in place, because the
-failed chunk never runs. A file that parses but raises an error part-way
-through can leave the state partly updated. There is no `.bak` fallback. If
-the rules file is missing or broken at startup, the worker starts without an
-`on_message`; it then logs every update as `on_message not found` and
-produces no actions. Check the file before you start or replace it — for
-example with `luac -p rules.lua`.
+How the worker applies a new file, and how to write a file that reloads
+cleanly, is in [RULES_API.md](RULES_API.md#reloads-and-your-rules).
+
+**Caveats:**
+
+- At startup there are no previous rules. If the rules file fails to load
+  for any of the reasons above, the worker logs
+  `worker N: initial rules load failed v1 sha256:4f1c2a9e7b0d: <cause>` at
+  `WARN` level and starts without an `on_message`; it then logs every
+  update as `on_message not found` and produces no actions. A missing,
+  unreadable or over-1 MiB file gives `rules_hash=none` in the banner and
+  `worker N: initial rules load failed: no rules snapshot (the rules file could not be read)`;
+  the first file that appears under the name loads as a reload. A file that
+  raises part-way through does not leave the handlers defined above the
+  error in place. There is no `.bak` fallback.
+- `luac -p rules.lua` catches syntax errors only. It does not catch a
+  missing or misspelled handler or an error raised while the file runs.
+  `zora-check` catches all three before you install the file (see
+  [Checking a Rules File](#checking-a-rules-file)).
 
 ---
 
-## State Management
+## Checking a Rules File
 
-Zora stores state in SQLite and exposes it to Lua via `bot.*` functions.
-Three namespaces exist:
+`zora-check` loads a rules file the way a worker does and reports whether a
+worker would accept it. It needs no server, database or Telegram, so a
+deploy script or CI job can run it before the file reaches `RULES_FILE`.
 
-| Namespace | Key type | Use case |
-|---|---|---|
-| user state | `user_id` (integer) | per-user conversation state, step tracking |
-| chat state | `chat_id` (integer) | per-group or per-channel state |
-| global state | arbitrary string | shared counters, feature flags |
+```bash
+zora-check rules_new.lua
+```
 
-User and chat state values are Lua tables that zora stores as JSON; a read for
-an unknown id returns an empty table `{}`, never `nil`. Global state maps a
-string key to a string value; a read for an unknown key returns `nil`.
+It prints one line of JSON on stdout:
 
-### Concurrency
+```
+{"ok":true,"rules":"sha256:4f1c2a9e7b0d","handlers":{"on_message":true,"on_schedule":false},"rules_api":1,"lua":"5.5.1"}
+{"ok":false,"rules":"sha256:9a03e1d2c4b8","error":"rules_new.lua:2: attempt to index a nil value (local 'cfg')\nstack traceback:\n\trules_new.lua:2: in main chunk","lua":"5.5.1"}
+{"ok":false,"rules":null,"error":"rules_new.lua: FileNotFound","lua":"5.5.1"}
+```
 
-Each worker thread holds its own SQLite connection in WAL mode. WAL lets reads
-run concurrently, and SQLite serialises writes internally.
+| Field | Meaning |
+|---|---|
+| `ok` | `true` when a worker would load the file |
+| `rules` | First 12 hex characters of the file's SHA-256, in the notation of the banner's `rules_hash` and of the reload lines; `null` when the tool could not read the file whole |
+| `handlers` | Which of `on_message` and `on_schedule` the file defines; present when `ok` is `true` |
+| `rules_api` | `bot.rules_api_version` of this build; present when `ok` is `true` |
+| `error` | Why the check failed: the load error as a worker logs it, or `<path>: <reason>` when the tool could not read the file or start Lua; present when `ok` is `false` |
+| `lua` | Lua release built into this build, as the banner's `lua` prints it; present in every report |
 
-The `hash(user_id) % worker_count` routing steers a user's updates to one
-worker in the common case, but this affinity is best-effort, not a guarantee.
-Under queue saturation an update overflows to another worker — a different
-SQLite connection — and within one worker a coroutine that yields on I/O lets
-the next update for the same user run before it resumes. Two updates for one
-user can therefore interleave. Write rules that tolerate this: prefer
-idempotent updates keyed on something stable (such as `message_id`), and treat
-ordering as a hint, not a guarantee.
+The exit status is 0 when `ok` is `true` and 1 when it is `false`. A usage
+error (no argument, more than one, or an argument that starts with `-`)
+exits with 2, writes the usage line to stderr and leaves stdout empty. Pass
+a file whose name starts with `-` as `./-name`.
+
+**What it checks.** `zora-check` uses the Lua 5.5 built into zora, the same
+sandbox and the same loader as a worker. A file passes when it compiles,
+its top level runs to the end, and its handlers pass the checks of a reload
+(see [Hot-Reload](#hot-reload)): `on_message` is a function, no handler name
+holds anything else, and no function name is a near miss of a handler's.
+The size limit is the same 1 MiB. `luac -p` checks only that the file
+compiles, and the system `luac` may be another Lua version.
+
+**What it leaves out.** `zora-check` opens no database and sends nothing.
+Every `bot.*` function raises
+`bot.<name>: not available in zora-check (called at load time)`;
+`tg.<method>{}` goes through `bot.emit` and raises with that name.
+`bot.rules_api_version`, `json.encode` and `json.decode` work as in a
+worker. `print` writes to stderr, so stdout holds the report alone.
+
+**Caveats:**
+
+- The handlers do not run. An error inside `on_message` shows only when an
+  update reaches it.
+- A `bot.*` call on the top level of the file fails the check, although a
+  worker would run it. Such calls do not belong on the top level (see
+  [Reloads and Your Rules](RULES_API.md#reloads-and-your-rules)).
+- A top-level loop that never ends hangs `zora-check`, as it hangs a worker
+  that loads the file. Run the check under a time limit.
+- It checks one file per run.
+
+**Deploy with a check:**
+
+```bash
+timeout 10 zora-check rules_new.lua \
+  && cp rules_new.lua rules.lua.tmp && mv rules.lua.tmp rules.lua
+```
+
+After the reload, each worker logs
+`reloaded rules … -> vN sha256:4f1c2a9e7b0d`. Its hash equals the `rules`
+field of the check, so the log shows that the file running is the file
+checked.
+
+The tool builds with the rest of zora; the binary is
+`zig-out/bin/zora-check`. `zig build zora-check -- rules_new.lua` builds and
+runs it in one step.
 
 ---
 
@@ -668,7 +523,8 @@ rather than readable JSON; see [Encrypting State at Rest](#encrypting-state-at-r
 
 By default zora stores state as plaintext JSON. Set `STATE_ENCRYPTION_KEY` to a
 passphrase and zora encrypts every stored payload instead. The feature is off
-unless the variable is set, and plaintext databases are unchanged.
+unless the variable holds a non-empty value: `STATE_ENCRYPTION_KEY=` counts as
+unset. Plaintext databases are unchanged.
 
 ### What it protects
 
@@ -749,9 +605,10 @@ STATE_ENCRYPTION_KEY=… zora-migrate --in state.db --out state.v2.db
 mv state.v2.db state.db   # once you are satisfied
 ```
 
-The presence of `STATE_ENCRYPTION_KEY` selects the output: set, the new database
-is encrypted (see [Encrypting State at Rest](#encrypting-state-at-rest)); unset,
-it is plaintext v2. The tool copies every user, chat, global, and scheduler row —
+`STATE_ENCRYPTION_KEY` selects the output as it does for the server: set to a
+non-empty value, the new database is encrypted (see
+[Encrypting State at Rest](#encrypting-state-at-rest)); unset or empty, it is
+plaintext v2. The tool copies every user, chat, global, and scheduler row —
 preserving scheduler ids and pending leases — then reopens the result to confirm
 it is valid before finishing. It refuses to overwrite an existing `--out` file and
 refuses a source that is not schema v1. It hardens its own process — it locks
@@ -812,7 +669,7 @@ between scrapes.
 | `zora_rules_reloads_total{outcome}` | counter | Hot reloads of the rules file. `outcome`: `ok`, `failed` |
 | `zora_scheduler_jobs_fired_total` | counter | Scheduled jobs claimed and dispatched to workers |
 | `zora_route_overflow_total` | counter | Updates placed on a non-primary worker because the primary queue was full |
-| `zora_route_drop_total` | counter | Updates dropped after the request was read, because every worker queue filled in the meantime. A connection shed at accept time, when every queue is already full, gets `503` and is not counted here |
+| `zora_route_drop_total` | counter | Webhook connections the server dropped for lack of capacity: every worker queue full (`503`), the connection limit of 1024 reached (closed without a response), or no memory for the request body (`500`). The server counts connections, not updates: at accept time it has not read the request yet. Telegram sends a dropped update again later |
 | `zora_throttle_429_total` | counter | HTTP 429 responses observed from the Telegram API |
 | `zora_throttle_delayed_total` | counter | Calls parked in the delay queue by rate limiting |
 | `zora_throttle_shed_total` | counter | Calls dropped on delay-queue overflow |
@@ -835,9 +692,10 @@ A ready-made Grafana dashboard covering every metric above ships at
 Prometheus datasource when prompted. `docs/grafana/check-dashboard.sh` checks
 the dashboard still covers every metric this build exposes.
 
-The `route_overflow` and `route_drop` counters record where the
-`hash(user_id) % worker_count` affinity relaxes under load — see
-[State Management](#concurrency).
+`route_overflow` records where the `hash(user_id) % worker_count` affinity
+relaxes under load — see [State and Delivery](RULES_API.md#concurrency). `route_drop`
+records load the server could not take at all; a rate above zero means zora
+does not keep up with the webhook traffic.
 
 ### The deprecated `METRICS_LOG` snapshot
 

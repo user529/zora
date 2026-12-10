@@ -28,6 +28,7 @@ const tg_schema = @import("tg_schema.zig");
 const io_pool = @import("io_pool.zig");
 const metrics_mod = @import("metrics.zig");
 const rt = @import("rt.zig");
+const rules_snapshot = @import("rules_snapshot.zig");
 const scheduler = @import("scheduler.zig");
 
 const log = std.log.scoped(.worker);
@@ -41,8 +42,11 @@ const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
 
 pub const WorkerArgs = struct {
     id: u8,
-    /// Null-terminated path to the Lua rules file (for initial load + reload).
-    rules_path: [:0]const u8,
+    /// The published rules snapshot: the worker loads its bytes at start,
+    /// and again whenever its version moves ahead of the one the worker saw.
+    /// Production code passes main's slot, which the watcher publishes into;
+    /// tests pass their own.
+    rules: *rules_snapshot.RulesSlot,
     /// Allocates the Lua state, ApiCall strings, and I/O job strings. Must be
     /// thread-safe (e.g. c_allocator): the dispatcher frees the ApiCalls on
     /// its own threads.
@@ -61,11 +65,6 @@ pub const WorkerArgs = struct {
     /// Set to true to request graceful shutdown. The worker stops taking
     /// updates, drains its parked coroutines, then exits.
     stop: *std.atomic.Value(bool),
-    /// Monotonically-increasing reload counter.  When the value advances past
-    /// the worker's local copy the rules file is reloaded before the next
-    /// on_message call.  Production code passes &watcher.reload_version;
-    /// tests inject a local counter for isolation.
-    reload_ver: *std.atomic.Value(u64),
     /// Hot-reloadable API schema for outgoing-call validation.
     /// Defaults to null — no schema, no validation (used by tests).
     schema: ?*tg_schema.SchemaSlot = null,
@@ -160,20 +159,92 @@ fn emitActions(args: *const WorkerArgs, actions: []types.ApiCall) void {
     args.allocator.free(actions);
 }
 
-/// Reload the rules file when the watcher has bumped the shared version.
-/// Counts the outcome; a failed load keeps the previous rules and still
-/// advances `local_ver`, so one broken file is logged once, not every loop.
-fn maybeReloadRules(engine: *lua_engine.LuaEngine, args: *const WorkerArgs, local_ver: *u64) void {
-    const global_ver = args.reload_ver.load(.acquire);
-    if (global_ver <= local_ver.*) return;
-    if (engine.loadFile(args.rules_path)) {
-        if (args.metrics) |m| m.incReload(.ok);
+/// The rules versions a worker knows: the last one it tried (`seen`) and
+/// the last one that loaded (`running`, null before any load succeeded).
+const LoadedRules = struct {
+    seen: u64 = 0,
+    running: ?rules_snapshot.RulesId = null,
+};
+
+/// Reload the rules when `slot` has published a version past `loaded.seen`.
+/// The worker copies the snapshot under the slot's mutex and loads its copy,
+/// so it runs the bytes the watcher read, never the file as it is now. The
+/// log names the version it ran before and the version it tried. A failed
+/// load logs its cause and keeps the previous rules, since loadBuffer()
+/// applies a file's globals all at once or not at all; `running` stays,
+/// so the next good reload still names the last version that loaded.
+/// `seen` advances either way, so one broken file is logged once, not
+/// every loop. Counts each outcome in `metrics`.
+fn maybeReloadRules(
+    engine: *lua_engine.LuaEngine,
+    id: u8,
+    slot: *rules_snapshot.RulesSlot,
+    metrics: ?*metrics_mod.Metrics,
+    loaded: *LoadedRules,
+) void {
+    if (slot.version.load(.acquire) <= loaded.seen) return;
+    // The version moved past `seen`, so the slot holds a snapshot.
+    const snap = (slot.snapshot() catch {
+        // The worker reads the version again for the log, because the copy did
+        // not happen.
+        loaded.seen = slot.version.load(.acquire);
+        log.warn("worker {d}: reload failed {f} -> v{d}, keeping {f}: out of memory copying the rules", .{
+            id, rules_snapshot.orNone(loaded.running), loaded.seen, keeping(loaded.running),
+        });
+        if (metrics) |m| m.incReload(.failed);
+        return;
+    }).?;
+    defer slot.gpa.free(snap.bytes);
+    const new = snap.id;
+    loaded.seen = new.version;
+    var diag: lua_engine.LoadDiag = .{};
+    if (engine.loadBuffer(snap.bytes, slot.path, &diag)) {
+        if (metrics) |m| m.incReload(.ok);
+        log.info("worker {d}: reloaded rules {f} -> {f}", .{ id, rules_snapshot.orNone(loaded.running), new });
+        loaded.running = new;
     } else |_| {
-        log.warn("worker {d}: reload failed", .{args.id});
-        if (args.metrics) |m| m.incReload(.failed);
+        log.warn("worker {d}: reload failed {f} -> {f}, keeping {f}: {s}", .{
+            id, rules_snapshot.orNone(loaded.running), new, keeping(loaded.running), diag.text(),
+        });
+        if (metrics) |m| m.incReload(.failed);
     }
-    local_ver.* = global_ver;
-    log.info("worker {d}: reloaded rules (v{d})", .{ args.id, local_ver.* });
+}
+
+fn formatKeeping(running: ?rules_snapshot.RulesId, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    if (running) |r| return w.print("v{d}", .{r.version});
+    try w.writeAll("none");
+}
+
+/// The version a failed reload keeps, for `{f}`: `v3`, or `none`.
+fn keeping(running: ?rules_snapshot.RulesId) std.fmt.Alt(?rules_snapshot.RulesId, formatKeeping) {
+    return .{ .data = running };
+}
+
+/// Load the snapshot the slot holds when the worker starts. A failure is
+/// logged and not fatal: the worker runs with no rules until a reload
+/// succeeds. It logs nothing on success: the startup banner names the
+/// version published at startup, and the watcher logs each later one.
+fn loadInitialRules(engine: *lua_engine.LuaEngine, args: *const WorkerArgs, loaded: *LoadedRules) void {
+    const slot = args.rules;
+    const maybe_snap = slot.snapshot() catch {
+        loaded.seen = slot.version.load(.acquire);
+        log.warn("worker {d}: initial rules load failed: out of memory copying the rules", .{args.id});
+        return;
+    };
+    // An empty slot is at v0, which `seen` already holds: the first publish
+    // reloads.
+    const snap = maybe_snap orelse {
+        log.warn("worker {d}: initial rules load failed: no rules snapshot (the rules file could not be read)", .{args.id});
+        return;
+    };
+    defer slot.gpa.free(snap.bytes);
+    loaded.seen = snap.id.version;
+    var diag: lua_engine.LoadDiag = .{};
+    engine.loadBuffer(snap.bytes, slot.path, &diag) catch {
+        log.warn("worker {d}: initial rules load failed {f}: {s}", .{ args.id, snap.id, diag.text() });
+        return;
+    };
+    loaded.running = snap.id;
 }
 
 // ---------------------------------------------------------------------------
@@ -205,12 +276,10 @@ pub fn workerThread(args: WorkerArgs) void {
     };
     defer engine.deinit();
 
-    engine.loadFile(args.rules_path) catch {
-        log.warn("worker {d}: initial rules load failed", .{args.id});
-    };
+    var loaded: LoadedRules = .{};
+    loadInitialRules(&engine, &args, &loaded);
     engine.setValidation(args.schema, args.validation);
 
-    var local_ver: u64 = args.reload_ver.load(.acquire);
     var coro_id_counter: u32 = 1;
 
     var inflight = InFlightMap.init(args.allocator);
@@ -390,7 +459,7 @@ pub fn workerThread(args: WorkerArgs) void {
         if (inflight.count() >= args.max_inflight) {
             // At ceiling: sleep briefly (avoids busy-spin) and check hot-reload
             // so rules changes are not blocked indefinitely by a full inflight map.
-            maybeReloadRules(&engine, &args, &local_ver);
+            maybeReloadRules(&engine, args.id, args.rules, args.metrics, &loaded);
             rt.sleepNs(args.io, 1 * std.time.ns_per_ms);
             continue;
         }
@@ -409,7 +478,7 @@ pub fn workerThread(args: WorkerArgs) void {
             const item = maybe_item.?;
             defer args.allocator.free(item.body);
 
-            maybeReloadRules(&engine, &args, &local_ver);
+            maybeReloadRules(&engine, args.id, args.rules, args.metrics, &loaded);
 
             const cid = coro_id_counter;
             coro_id_counter +%= 1;
@@ -530,19 +599,30 @@ pub fn hashUserId(user_id: i64, worker_count: u32) u32 {
 const testing = std.testing;
 const Queue = queue_mod.Queue;
 
-/// Test helper: spin-wait until `queue.len() >= n` or `timeout_ms` elapses.
-fn waitQueue(q: anytype, n: usize, timeout_ms: u64) bool {
-    const start = rt.nowMs(testing.io);
-    while (q.len() < n) {
-        if (@as(u64, @intCast(rt.nowMs(testing.io) - start)) >= timeout_ms) return false;
-        rt.sleepNs(testing.io, 2 * std.time.ns_per_ms);
-    }
-    return true;
-}
-
 /// Test helper: pop the next ApiCall for inspection. The caller frees it.
 fn popAction(q: *Queue(types.ApiCall)) types.ApiCall {
     return q.pop();
+}
+
+/// Current `coroutines_inflight` gauge, for `waitAtLeast`. The gauge is
+/// signed; the clamp at 0 keeps a negative value from panicking in `@intCast`.
+fn inflightCount(m: *metrics_mod.Metrics) usize {
+    return @intCast(@max(0, m.coroutines_inflight.load(.monotonic)));
+}
+
+/// 1 once the worker has called commit(), which clears the seam
+/// `fail_next_commit`, else 0, for `waitAtLeast`.
+fn commitFired(db: *state_store.StateStore) usize {
+    return @intFromBool(!db.fail_next_commit);
+}
+
+/// 1 once user 11's state holds the write made before the yield, else 0, for
+/// `waitAtLeast`. A read error also gives 0: the wait then times out and the
+/// test fails without the error name.
+fn preKept(db: *state_store.StateStore) usize {
+    const data = db.getUserState(11) catch return 0;
+    defer testing.allocator.free(data);
+    return @intFromBool(std.mem.find(u8, data, "\"pre\":\"kept\"") != null);
 }
 
 // ── Shared test setup ────────────────────────────────────────────────────────
@@ -560,6 +640,9 @@ fn testWorkItem(allocator: std.mem.Allocator, body: []const u8) !types.WorkItem 
 const StubServer = struct { port: u16, thread: std.Thread };
 
 const boundPort = @import("test_util.zig").boundPort;
+const tmpDbPath = @import("test_util.zig").tmpDbPath;
+const waitAtLeast = @import("test_util.zig").waitAtLeast;
+const atomicCount = @import("test_util.zig").atomicCount;
 
 /// Drain an HTTP request head line-by-line (keep-alive clients never EOF, so a
 /// single readSliceShort would block forever trying to fill its buffer).
@@ -697,13 +780,13 @@ const AsyncTestCtx = struct {
     rq_ptrs: [1]*Queue(io_pool.IoResult),
     pool: io_pool.IoPool,
     stop: std.atomic.Value(bool),
-    reload_ver: std.atomic.Value(u64),
     /// Deterministic clock for tests that fire the coroutine reaper structurally.
     /// Default-initialised here; a test passes its address to spawnWorkerClock
     /// and advances it instead of sleeping past the wall-clock deadline.
     clock: std.atomic.Value(i64),
-    path_buf: [std.fs.max_path_bytes + 1]u8,
-    rules_path: [:0]const u8,
+    /// The rules snapshot the worker loads; init() publishes the initial
+    /// file, and a test that rewrites the file calls `rules.refresh()`.
+    rules: rules_snapshot.RulesSlot,
     allocator: std.mem.Allocator,
     /// Optional metrics sink passed to the spawned worker (null = don't count).
     metrics: ?*metrics_mod.Metrics,
@@ -720,10 +803,10 @@ const AsyncTestCtx = struct {
         errdefer self.tmp.cleanup();
 
         try self.tmp.dir.writeFile(testing.io, .{ .sub_path = "rules.lua", .data = lua_src });
-
-        const path_len = try self.tmp.dir.realPathFile(testing.io, "rules.lua", self.path_buf[0..std.fs.max_path_bytes]);
-        self.path_buf[path_len] = 0;
-        self.rules_path = self.path_buf[0..path_len :0];
+        var path_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
+        self.rules = try rules_snapshot.RulesSlot.init(allocator, testing.io, try tmpDbPath(&self.tmp, "rules.lua", &path_buf));
+        errdefer self.rules.deinit();
+        _ = self.rules.refresh();
 
         self.db = try state_store.StateStore.open(allocator, ":memory:");
         errdefer self.db.close();
@@ -746,7 +829,6 @@ const AsyncTestCtx = struct {
         errdefer self.pool.deinit();
 
         self.stop = std.atomic.Value(bool).init(false);
-        self.reload_ver = std.atomic.Value(u64).init(0);
         self.clock = std.atomic.Value(i64).init(0);
         self.metrics = null;
     }
@@ -765,14 +847,13 @@ const AsyncTestCtx = struct {
     ) !std.Thread {
         return std.Thread.spawn(.{}, workerThread, .{WorkerArgs{
             .id = 0,
-            .rules_path = self.rules_path,
+            .rules = &self.rules,
             .allocator = self.allocator,
             .io = testing.io,
             .queue = &self.input_q,
             .dispatcher_queue = &self.output_q,
             .db = &self.db,
             .stop = &self.stop,
-            .reload_ver = &self.reload_ver,
             .io_pool_ptr = &self.pool,
             .io_result_queue = &self.result_q,
             .max_inflight = max_inflight,
@@ -800,6 +881,7 @@ const AsyncTestCtx = struct {
         self.output_q.deinit(self.allocator);
         self.input_q.deinit(self.allocator);
         self.db.close();
+        self.rules.deinit();
         self.tmp.cleanup();
     }
 };
@@ -814,9 +896,9 @@ const TestCtx = struct {
     input_q: Queue(types.WorkItem),
     output_q: Queue(types.ApiCall),
     stop: std.atomic.Value(bool),
-    reload_ver: std.atomic.Value(u64),
-    path_buf: [std.fs.max_path_bytes + 1]u8,
-    rules_path: [:0]const u8,
+    /// The rules snapshot the worker loads; init() publishes the initial
+    /// file, and a test that rewrites the file calls `rules.refresh()`.
+    rules: rules_snapshot.RulesSlot,
     allocator: std.mem.Allocator,
 
     fn init(allocator: std.mem.Allocator, lua_src: []const u8) !TestCtx {
@@ -829,13 +911,11 @@ const TestCtx = struct {
         self.tmp = testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
 
-        // Write initial rules file.
         try self.tmp.dir.writeFile(testing.io, .{ .sub_path = "rules.lua", .data = lua_src });
-
-        // Resolve absolute path (null-terminated).
-        const path_len = try self.tmp.dir.realPathFile(testing.io, "rules.lua", self.path_buf[0..std.fs.max_path_bytes]);
-        self.path_buf[path_len] = 0;
-        self.rules_path = self.path_buf[0..path_len :0];
+        var path_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
+        self.rules = try rules_snapshot.RulesSlot.init(allocator, testing.io, try tmpDbPath(&self.tmp, "rules.lua", &path_buf));
+        errdefer self.rules.deinit();
+        _ = self.rules.refresh();
 
         self.db = try state_store.StateStore.open(allocator, db_path);
         errdefer self.db.close();
@@ -847,21 +927,19 @@ const TestCtx = struct {
         errdefer self.output_q.deinit(allocator);
 
         self.stop = std.atomic.Value(bool).init(false);
-        self.reload_ver = std.atomic.Value(u64).init(0);
         return self;
     }
 
     fn spawnWorker(self: *TestCtx) !std.Thread {
         const args = WorkerArgs{
             .id = 0,
-            .rules_path = self.rules_path,
+            .rules = &self.rules,
             .allocator = self.allocator,
             .io = testing.io,
             .queue = &self.input_q,
             .dispatcher_queue = &self.output_q,
             .db = &self.db,
             .stop = &self.stop,
-            .reload_ver = &self.reload_ver,
         };
         return std.Thread.spawn(.{}, workerThread, .{args});
     }
@@ -877,6 +955,7 @@ const TestCtx = struct {
         self.output_q.deinit(self.allocator);
         self.input_q.deinit(self.allocator);
         self.db.close();
+        self.rules.deinit();
         self.tmp.cleanup();
     }
 };
@@ -912,7 +991,7 @@ test "Lua error rolls back the update's state; the next update commits and is de
     try ctx.input_q.push(try asyncWorkItem(testing.allocator, "{\"boom\":true}"));
     try ctx.input_q.push(try asyncWorkItem(testing.allocator, "{\"boom\":false}"));
 
-    try testing.expect(waitQueue(&ctx.output_q, 1, 2_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 2_000));
     const action = ctx.output_q.pop();
     defer types.freeApiCall(action, testing.allocator);
     try testing.expectEqualStrings("sendMessage", action.method);
@@ -959,14 +1038,13 @@ test "strict schema validation drops a failing call before the dispatcher" {
     var ctx = try TestCtx.init(testing.allocator, RULE);
     const t = try std.Thread.spawn(.{}, workerThread, .{WorkerArgs{
         .id = 0,
-        .rules_path = ctx.rules_path,
+        .rules = &ctx.rules,
         .allocator = testing.allocator,
         .io = testing.io,
         .queue = &ctx.input_q,
         .dispatcher_queue = &ctx.output_q,
         .db = &ctx.db,
         .stop = &ctx.stop,
-        .reload_ver = &ctx.reload_ver,
         .schema = &slot,
         .validation = .strict,
     }});
@@ -977,7 +1055,7 @@ test "strict schema validation drops a failing call before the dispatcher" {
     }
 
     try ctx.input_q.push(try testWorkItem(testing.allocator, "{\"update_id\":1}"));
-    try testing.expect(waitQueue(&ctx.output_q, 1, 1000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 1000));
     const action = popAction(&ctx.output_q);
     defer types.freeApiCall(action, testing.allocator);
     try testing.expect(bodyHas(action.payload.json, "\"chat_id\":2"));
@@ -1058,7 +1136,7 @@ test "bot.http_request yields, resumes with status and case-insensitive headers"
     rt.sleepNs(testing.io, 30 * std.time.ns_per_ms);
     try ctx.input_q.push(try asyncWorkItem(testing.allocator, "{\"update_id\":1}"));
 
-    try testing.expect(waitQueue(&ctx.output_q, 1, 5_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 5_000));
     const action = ctx.output_q.pop();
     defer types.freeApiCall(action, testing.allocator);
 
@@ -1131,7 +1209,7 @@ test "slow coroutine parked; same worker processes fast update first" {
     defer types.freeApiCall(fast_action, testing.allocator);
     try testing.expectEqualStrings("fast_done", fast_action.method);
 
-    try testing.expect(waitQueue(&ctx.output_q, 1, 1_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 1_000));
     const slow_action = ctx.output_q.pop();
     defer types.freeApiCall(slow_action, testing.allocator);
     try testing.expectEqualStrings("slow_done", slow_action.method);
@@ -1170,7 +1248,7 @@ test "state written in a resumed (post-I/O) segment commits and is read by a lat
 
     // Update 1: yields on http_request, writes user_state in the resumed segment.
     try ctx.input_q.push(try asyncWorkItem(testing.allocator, "{\"write\":true}"));
-    try testing.expect(waitQueue(&ctx.output_q, 1, 5_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 5_000));
     {
         const a = ctx.output_q.pop();
         defer types.freeApiCall(a, testing.allocator);
@@ -1179,7 +1257,7 @@ test "state written in a resumed (post-I/O) segment commits and is read by a lat
 
     // Update 2 (sync): reads the state the resumed segment committed.
     try ctx.input_q.push(try asyncWorkItem(testing.allocator, "{\"write\":false}"));
-    try testing.expect(waitQueue(&ctx.output_q, 1, 5_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 5_000));
     {
         const a = ctx.output_q.pop();
         defer types.freeApiCall(a, testing.allocator);
@@ -1224,25 +1302,14 @@ test "write before a yield survives a later-segment failure; the worker continue
     // The resumed segment errors, so no action is dispatched. Poll the state
     // store until the pre-yield write lands (it commits when the coroutine
     // parks), bounded so a regression that drops it fails rather than hangs.
-    var found = false;
-    var waited: u64 = 0;
-    while (waited < 5_000) : (waited += 10) {
-        const data = try ctx.db.getUserState(11);
-        defer testing.allocator.free(data);
-        if (std.mem.find(u8, data, "\"pre\":\"kept\"") != null) {
-            found = true;
-            break;
-        }
-        rt.sleepNs(testing.io, 10 * std.time.ns_per_ms);
-    }
-    try testing.expect(found);
+    try testing.expect(waitAtLeast(&ctx.db, preKept, 1, 5_000));
 
     // No action was dispatched by the failed workflow.
     try testing.expectEqual(@as(usize, 0), ctx.output_q.len());
 
     // The aborted workflow freed its slot: the next update is answered.
     try ctx.input_q.push(try asyncWorkItem(testing.allocator, "{\"next\":true}"));
-    try testing.expect(waitQueue(&ctx.output_q, 1, 2_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 2_000));
     const action = ctx.output_q.pop();
     defer types.freeApiCall(action, testing.allocator);
     try testing.expectEqualStrings("survived", action.method);
@@ -1321,16 +1388,7 @@ test "resume-path COMMIT failure drops the segment's actions and its state write
     // The resume commit fails → actions dropped, state rolled back. There is no
     // dispatched action to wait on, so poll the seam reset as the completion
     // marker (it clears when the resume commit fires).
-    var fired = false;
-    var waited: u64 = 0;
-    while (waited < 5_000) : (waited += 10) {
-        if (!ctx.db.fail_next_commit) {
-            fired = true;
-            break;
-        }
-        rt.sleepNs(testing.io, 10 * std.time.ns_per_ms);
-    }
-    try testing.expect(fired);
+    try testing.expect(waitAtLeast(&ctx.db, commitFired, 1, 5_000));
 
     // (a) the resumed segment's action was NOT dispatched.
     try testing.expectEqual(@as(usize, 0), ctx.output_q.len());
@@ -1386,7 +1444,7 @@ test "no transaction is held across a yield — a second writer is not blocked" 
     // transaction would impose — so a regression (transaction held across the
     // yield) fails this assertion instead of passing slowly.
     try ctx.input_q.push(try asyncWorkItem(testing.allocator, "{\"park\":false}"));
-    try testing.expect(waitQueue(&ctx.output_q, 1, 2_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 2_000));
     {
         const a = ctx.output_q.pop();
         defer types.freeApiCall(a, testing.allocator);
@@ -1437,7 +1495,7 @@ test "re-yield against a populated inflight map — 8 coroutines, two yields eac
         try ctx.input_q.push(try asyncWorkItem(testing.allocator, "{\"update_id\":1}"));
     }
 
-    try testing.expect(waitQueue(&ctx.output_q, N, 10_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, N, 10_000));
     for (0..N) |_| {
         const action = ctx.output_q.pop();
         defer types.freeApiCall(action, testing.allocator);
@@ -1479,14 +1537,13 @@ test "coroutine past WORKFLOW_DEADLINE_MS is reaped; worker continues" {
     ctx.clock.store(1_000, .release);
     const t = try std.Thread.spawn(.{}, workerThread, .{WorkerArgs{
         .id = 0,
-        .rules_path = ctx.rules_path,
+        .rules = &ctx.rules,
         .allocator = ctx.allocator,
         .io = testing.io,
         .queue = &ctx.input_q,
         .dispatcher_queue = &ctx.output_q,
         .db = &ctx.db,
         .stop = &ctx.stop,
-        .reload_ver = &ctx.reload_ver,
         .io_pool_ptr = &ctx.pool,
         .io_result_queue = &ctx.result_q,
         .max_inflight = 64,
@@ -1494,41 +1551,33 @@ test "coroutine past WORKFLOW_DEADLINE_MS is reaped; worker continues" {
         .metrics = &m,
         .clock_ms = &ctx.clock,
     }});
+    // Defers run in reverse: the hang stub closes first and unblocks the
+    // `io_pool` HTTP thread before `ctx.deinit` joins the pool.
+    defer ctx.deinit(t);
+    defer hang.deinit();
 
     rt.sleepNs(testing.io, 30 * std.time.ns_per_ms);
     try ctx.input_q.push(try asyncWorkItem(testing.allocator, hang_body));
 
     // Wait for the coroutine to park (the reaper only acts on parked entries).
     {
-        var waited: u64 = 0;
-        while (m.coroutines_inflight.load(.monotonic) == 0 and waited < 2_000) : (waited += 5) {
-            rt.sleepNs(testing.io, 5 * std.time.ns_per_ms);
-        }
+        _ = waitAtLeast(&m, inflightCount, 1, 2_000);
         try testing.expectEqual(@as(i64, 1), m.coroutines_inflight.load(.monotonic));
     }
 
     // Advance the clock past the deadline (1_000 + 200). The next reaper pass
     // fires; poll the reaped count rather than sleeping a wall-clock margin.
     ctx.clock.store(1_500, .release);
-    {
-        var waited: u64 = 0;
-        while (m.coroutines_reaped_total.load(.monotonic) == 0 and waited < 2_000) : (waited += 5) {
-            rt.sleepNs(testing.io, 5 * std.time.ns_per_ms);
-        }
-    }
+    _ = waitAtLeast(&m.coroutines_reaped_total, atomicCount, 1, 2_000);
     try testing.expectEqual(@as(u64, 1), m.coroutines_reaped_total.load(.monotonic));
     try testing.expectEqual(@as(i64, 0), m.coroutines_inflight.load(.monotonic));
 
     // The worker keeps running after the reap: a fresh update is answered.
     try ctx.input_q.push(try asyncWorkItem(testing.allocator, "{\"hang\":false}"));
-    try testing.expect(waitQueue(&ctx.output_q, 1, 2_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 2_000));
     const action = ctx.output_q.pop();
     defer types.freeApiCall(action, testing.allocator);
     try testing.expectEqualStrings("ok", action.method);
-
-    // Unblock the io_pool HTTP thread before deinit joins the pool.
-    hang.deinit();
-    ctx.deinit(t);
 }
 
 test "at inflight ceiling new updates are not dequeued until a slot frees" {
@@ -1587,7 +1636,7 @@ test "at inflight ceiling new updates are not dequeued until a slot frees" {
     rt.sleepNs(testing.io, 100 * std.time.ns_per_ms);
     try testing.expectEqual(@as(usize, 0), ctx.output_q.len());
 
-    try testing.expect(waitQueue(&ctx.output_q, 2, 2_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 2, 2_000));
     try testing.expectEqual(@as(usize, 2), ctx.output_q.len());
 }
 
@@ -1610,7 +1659,7 @@ test "bot.exec and bot.shell deliver results to coroutine" {
     rt.sleepNs(testing.io, 30 * std.time.ns_per_ms);
 
     try ctx.input_q.push(try asyncWorkItem(testing.allocator, "{\"kind\":\"exec\"}"));
-    try testing.expect(waitQueue(&ctx.output_q, 1, 3_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 3_000));
     const exec_action = ctx.output_q.pop();
     defer types.freeApiCall(exec_action, testing.allocator);
     try testing.expectEqualStrings("exec_result", exec_action.method);
@@ -1618,7 +1667,7 @@ test "bot.exec and bot.shell deliver results to coroutine" {
     try testing.expect(std.mem.find(u8, exec_action.payload.json, "execok") != null);
 
     try ctx.input_q.push(try asyncWorkItem(testing.allocator, "{\"kind\":\"shell\"}"));
-    try testing.expect(waitQueue(&ctx.output_q, 1, 3_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 3_000));
     const shell_action = ctx.output_q.pop();
     defer types.freeApiCall(shell_action, testing.allocator);
     try testing.expectEqualStrings("shell_result", shell_action.method);
@@ -1663,15 +1712,15 @@ test "hot-reload while coroutine is parked; parked completes on old rules; next 
             \\end
         });
     }
-    _ = ctx.reload_ver.fetchAdd(1, .release);
+    _ = ctx.rules.refresh();
 
-    try testing.expect(waitQueue(&ctx.output_q, 1, 5_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 5_000));
     const old_action = ctx.output_q.pop();
     defer types.freeApiCall(old_action, testing.allocator);
     try testing.expectEqualStrings("old_rules", old_action.method);
 
     try ctx.input_q.push(try asyncWorkItem(testing.allocator, "{\"update_id\":99}"));
-    try testing.expect(waitQueue(&ctx.output_q, 1, 2_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 2_000));
     const new_action = ctx.output_q.pop();
     defer types.freeApiCall(new_action, testing.allocator);
     try testing.expectEqualStrings("new_rules", new_action.method);
@@ -1692,7 +1741,7 @@ test "bot.send_message parks until the dispatcher reports the message_id" {
 
     try ctx.input_q.push(try asyncWorkItem(testing.allocator, "{\"update_id\":2}"));
 
-    try testing.expect(waitQueue(&ctx.output_q, 1, 2_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 2_000));
     const send_call = ctx.output_q.pop();
     defer types.freeApiCall(send_call, testing.allocator);
     try testing.expectEqualStrings("sendMessage", send_call.method);
@@ -1708,7 +1757,7 @@ test "bot.send_message parks until the dispatcher reports the message_id" {
         .outcome = .{ .send = .{ .message_id = 99 } },
     });
 
-    try testing.expect(waitQueue(&ctx.output_q, 1, 2_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 2_000));
     const edit_call = ctx.output_q.pop();
     defer types.freeApiCall(edit_call, testing.allocator);
     try testing.expectEqualStrings("editMessageText", edit_call.method);
@@ -1733,7 +1782,7 @@ test "tracked send failure → Lua error raised; pcall catches; worker continues
 
     try ctx.input_q.push(try asyncWorkItem(testing.allocator, "{\"update_id\":3}"));
 
-    try testing.expect(waitQueue(&ctx.output_q, 1, 2_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 2_000));
     const send_call = ctx.output_q.pop();
     const tracking = send_call.tracking.?;
     types.freeApiCall(send_call, testing.allocator);
@@ -1745,7 +1794,7 @@ test "tracked send failure → Lua error raised; pcall catches; worker continues
         .outcome = .{ .err = err_msg },
     });
 
-    try testing.expect(waitQueue(&ctx.output_q, 1, 2_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 2_000));
     const handled = ctx.output_q.pop();
     defer types.freeApiCall(handled, testing.allocator);
     try testing.expectEqualStrings("error_handled", handled.method);
@@ -1753,7 +1802,7 @@ test "tracked send failure → Lua error raised; pcall catches; worker continues
 
     // The worker continues: the next update parks on a fresh tracked send.
     try ctx.input_q.push(try asyncWorkItem(testing.allocator, "{\"update_id\":4}"));
-    try testing.expect(waitQueue(&ctx.output_q, 1, 2_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 2_000));
     const next = ctx.output_q.pop();
     defer types.freeApiCall(next, testing.allocator);
     try testing.expect(next.tracking != null);
@@ -1773,7 +1822,7 @@ test "bot.emit send_message (fire-and-forget) does not park coroutine" {
 
     try ctx.input_q.push(try asyncWorkItem(testing.allocator, "{\"update_id\":5}"));
 
-    try testing.expect(waitQueue(&ctx.output_q, 1, 2_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 2_000));
     const action = ctx.output_q.pop();
     defer types.freeApiCall(action, testing.allocator);
 
@@ -1806,14 +1855,13 @@ test "worker drains in-flight coroutines on stop; exits cleanly" {
 
     const t = try std.Thread.spawn(.{}, workerThread, .{WorkerArgs{
         .id = 0,
-        .rules_path = ctx.rules_path,
+        .rules = &ctx.rules,
         .allocator = ctx.allocator,
         .io = testing.io,
         .queue = &ctx.input_q,
         .dispatcher_queue = &ctx.output_q,
         .db = &ctx.db,
         .stop = &ctx.stop,
-        .reload_ver = &ctx.reload_ver,
         .io_pool_ptr = &ctx.pool,
         .io_result_queue = &ctx.result_q,
         .max_inflight = 64,
@@ -1861,14 +1909,13 @@ test "worker exits within WORKFLOW_DEADLINE_MS + 200ms with non-responding stub"
 
     const t = try std.Thread.spawn(.{}, workerThread, .{WorkerArgs{
         .id = 0,
-        .rules_path = ctx.rules_path,
+        .rules = &ctx.rules,
         .allocator = ctx.allocator,
         .io = testing.io,
         .queue = &ctx.input_q,
         .dispatcher_queue = &ctx.output_q,
         .db = &ctx.db,
         .stop = &ctx.stop,
-        .reload_ver = &ctx.reload_ver,
         .io_pool_ptr = &ctx.pool,
         .io_result_queue = &ctx.result_q,
         .max_inflight = 64,
@@ -1901,6 +1948,7 @@ test "worker exits within WORKFLOW_DEADLINE_MS + 200ms with non-responding stub"
     ctx.output_q.deinit(ctx.allocator);
     ctx.input_q.deinit(ctx.allocator);
     ctx.db.close();
+    ctx.rules.deinit();
     ctx.tmp.cleanup();
 
     // worker must exit within WORKFLOW_DEADLINE_MS + 200ms epsilon.
@@ -1910,10 +1958,8 @@ test "worker exits within WORKFLOW_DEADLINE_MS + 200ms with non-responding stub"
 test "scheduled job fires on_schedule and deletes its row (at-least-once happy path)" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const plen = try tmp.dir.realPathFile(testing.io, ".", pbuf[0..std.fs.max_path_bytes]);
-    var dbbuf: [std.fs.max_path_bytes + 8]u8 = undefined;
-    const db_path = try std.mem.printSentinel(&dbbuf, "{s}/s.db", .{pbuf[0..plen]}, 0);
+    var db_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
+    const db_path = try tmpDbPath(&tmp, "s.db", &db_buf);
 
     // Seed a due job through one connection.
     {
@@ -1923,6 +1969,7 @@ test "scheduled job fires on_schedule and deletes its row (at-least-once happy p
     }
 
     var ctx = try TestCtx.initWithDb(testing.allocator,
+        \\function on_message(u) return {} end
         \\function on_schedule(payload, id)
         \\  return { { method = "sendMessage", params = { chat_id = payload.chat, text = "fired" } } }
         \\end
@@ -1949,7 +1996,7 @@ test "scheduled job fires on_schedule and deletes its row (at-least-once happy p
     }
 
     // The worker emits the sendMessage from on_schedule.
-    try testing.expect(waitQueue(&ctx.output_q, 1, 3000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 3000));
     const action = popAction(&ctx.output_q);
     defer types.freeApiCall(action, testing.allocator);
     try testing.expect(bodyHas(action.payload.json, "\"text\":\"fired\""));
@@ -1973,10 +2020,8 @@ test "scheduled job whose handler COMMIT fails keeps its row (delete atomic with
     // that fails.
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const plen = try tmp.dir.realPathFile(testing.io, ".", pbuf[0..std.fs.max_path_bytes]);
-    var dbbuf: [std.fs.max_path_bytes + 8]u8 = undefined;
-    const db_path = try std.mem.printSentinel(&dbbuf, "{s}/s.db", .{pbuf[0..plen]}, 0);
+    var db_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
+    const db_path = try tmpDbPath(&tmp, "s.db", &db_buf);
 
     // Seed one due job through a throwaway connection so the row is durable in
     // the file DB before the worker fires it.
@@ -1988,6 +2033,7 @@ test "scheduled job whose handler COMMIT fails keeps its row (delete atomic with
     }
 
     var ctx = try TestCtx.initWithDb(testing.allocator,
+        \\function on_message(u) return {} end
         \\function on_schedule(payload, id)
         \\  return { { method = "sendMessage", params = { chat_id = payload.chat, text = "fired" } } }
         \\end
@@ -2010,16 +2056,7 @@ test "scheduled job whose handler COMMIT fails keeps its row (delete atomic with
     // action is dispatched (commit failed → actions dropped), so there is no
     // output-queue signal to wait on; poll the seam's reset as the completion
     // marker, then assert the row survived.
-    var fired = false;
-    var waited: u64 = 0;
-    while (waited < 3_000) : (waited += 10) {
-        if (!ctx.db.fail_next_commit) {
-            fired = true;
-            break;
-        }
-        rt.sleepNs(testing.io, 10 * std.time.ns_per_ms);
-    }
-    try testing.expect(fired);
+    try testing.expect(waitAtLeast(&ctx.db, commitFired, 1, 3_000));
 
     // The row must still be present and re-claimable through a fresh connection:
     // the delete was rolled back with the failed commit, not orphaned.
@@ -2030,7 +2067,7 @@ test "scheduled job whose handler COMMIT fails keeps its row (delete atomic with
     try testing.expectEqual(@as(usize, 0), ctx.output_q.len());
 }
 
-test "hot-reload: the next update runs the new rules; rules_reloads counts success and failure" {
+test "hot-reload: the next update runs the new rules; a failed reload keeps them; rules_reloads counts both" {
     var ctx: AsyncTestCtx = undefined;
     try ctx.init(testing.allocator,
         \\function on_message(update) return {} end
@@ -2038,9 +2075,10 @@ test "hot-reload: the next update runs the new rules; rules_reloads counts succe
     var m = metrics_mod.Metrics{};
     ctx.metrics = &m;
     const t = try ctx.spawnWorker(64, 60_000);
+    defer ctx.deinit(t);
 
-    // Let the worker load initial rules and record local_ver before this
-    // test's own reload_ver bump — otherwise the bump can land
+    // Let the worker take its initial snapshot before this test's own
+    // publish — otherwise the publish can land
     // before the worker's startup snapshot, making the worker believe the
     // reload already happened and silently skip the counted reload path.
     rt.sleepNs(testing.io, 30 * std.time.ns_per_ms);
@@ -2054,26 +2092,193 @@ test "hot-reload: the next update runs the new rules; rules_reloads counts succe
         \\  return { { method="sendMessage", params={ chat_id=1, text="v2" } } }
         \\end
     });
-    _ = ctx.reload_ver.fetchAdd(1, .release);
+    _ = ctx.rules.refresh();
     try ctx.input_q.push(.{ .body = try testing.allocator.dupe(u8, UPDATE), .user_id = 1 });
-    try testing.expect(waitQueue(&ctx.output_q, 1, 4_000));
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 4_000));
     {
         const action = ctx.output_q.pop();
         defer types.freeApiCall(action, testing.allocator);
         try testing.expect(bodyHas(action.payload.json, "\"text\":\"v2\""));
     }
 
-    // Failed reload: rewrite invalid Lua, bump again, deliver work.
+    // Failed reload: rewrite invalid Lua, bump again, deliver work. The
+    // previous rules stay in place and answer the update.
     try ctx.tmp.dir.writeFile(testing.io, .{ .sub_path = "rules.lua", .data = "function on_message(" });
-    _ = ctx.reload_ver.fetchAdd(1, .release);
+    _ = ctx.rules.refresh();
     try ctx.input_q.push(.{ .body = try testing.allocator.dupe(u8, UPDATE), .user_id = 1 });
-    var waited: u64 = 0;
-    while (waited < 4_000 and m.rules_reloads[@backingInt(metrics_mod.ReloadOutcome.failed)].load(.monotonic) == 0) {
-        rt.sleepNs(testing.io, 20 * std.time.ns_per_ms);
-        waited += 20;
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 4_000));
+    {
+        const action = ctx.output_q.pop();
+        defer types.freeApiCall(action, testing.allocator);
+        try testing.expect(bodyHas(action.payload.json, "\"text\":\"v2\""));
     }
-    ctx.deinit(t);
 
+    // The worker reloads before it runs the update, so both counters are
+    // final once the reply is out.
     try testing.expectEqual(@as(u64, 1), m.rules_reloads[@backingInt(metrics_mod.ReloadOutcome.ok)].load(.monotonic));
     try testing.expectEqual(@as(u64, 1), m.rules_reloads[@backingInt(metrics_mod.ReloadOutcome.failed)].load(.monotonic));
+}
+
+test "hot-reload keeps a global the new rules read with `x = x or ...`" {
+    // A reload runs the new file in the worker's existing Lua state, so a
+    // global the old rules set is still there for the new rules to pick up.
+    var ctx: AsyncTestCtx = undefined;
+    try ctx.init(testing.allocator,
+        \\seen = seen or { n = 0 }
+        \\function on_message(u)
+        \\  seen.n = seen.n + 1
+        \\  return { { method = "sendMessage", params = { chat_id = 1, text = "v1:" .. seen.n } } }
+        \\end
+    , .{ .thread_count = 1, .queue_capacity = 8, .timeout_ms = 2_000, .proc_max_output = 4096 });
+    const t = try ctx.spawnWorker(64, 60_000);
+    defer ctx.deinit(t);
+
+    const UPDATE = "{\"message\":{\"text\":\"x\",\"from\":{\"id\":1},\"chat\":{\"id\":1}}}";
+
+    try ctx.input_q.push(.{ .body = try testing.allocator.dupe(u8, UPDATE), .user_id = 1 });
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 4_000));
+    {
+        const action = ctx.output_q.pop();
+        defer types.freeApiCall(action, testing.allocator);
+        try testing.expect(bodyHas(action.payload.json, "\"text\":\"v1:1\""));
+    }
+
+    try ctx.tmp.dir.writeFile(testing.io, .{ .sub_path = "rules.lua", .data =
+        \\seen = seen or { n = 0 }
+        \\function on_message(u)
+        \\  seen.n = seen.n + 1
+        \\  return { { method = "sendMessage", params = { chat_id = 1, text = "v2:" .. seen.n } } }
+        \\end
+    });
+    _ = ctx.rules.refresh();
+    try ctx.input_q.push(.{ .body = try testing.allocator.dupe(u8, UPDATE), .user_id = 1 });
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 4_000));
+    {
+        const action = ctx.output_q.pop();
+        defer types.freeApiCall(action, testing.allocator);
+        try testing.expect(bodyHas(action.payload.json, "\"text\":\"v2:2\""));
+    }
+}
+
+test "a worker loads the snapshot's bytes, not the file on disk" {
+    var ctx: AsyncTestCtx = undefined;
+    try ctx.init(testing.allocator,
+        \\function on_message(update)
+        \\  return { { method="sendMessage", params={ chat_id=1, text="v1" } } }
+        \\end
+    , .{ .thread_count = 1, .queue_capacity = 8, .timeout_ms = 2_000, .proc_max_output = 4096 });
+    const t = try ctx.spawnWorker(64, 60_000);
+    defer ctx.deinit(t);
+    // Let the worker take its initial snapshot before the next publish.
+    rt.sleepNs(testing.io, 30 * std.time.ns_per_ms);
+
+    try ctx.tmp.dir.writeFile(testing.io, .{ .sub_path = "rules.lua", .data =
+        \\function on_message(update)
+        \\  return { { method="sendMessage", params={ chat_id=1, text="v2" } } }
+        \\end
+    });
+    try testing.expect(ctx.rules.refresh() != null);
+    // A write the watcher has not published: the worker must not see it.
+    try ctx.tmp.dir.writeFile(testing.io, .{ .sub_path = "rules.lua", .data =
+        \\function on_message(update)
+        \\  return { { method="sendMessage", params={ chat_id=1, text="v3" } } }
+        \\end
+    });
+
+    const UPDATE = "{\"message\":{\"text\":\"x\",\"from\":{\"id\":1},\"chat\":{\"id\":1}}}";
+    try ctx.input_q.push(.{ .body = try testing.allocator.dupe(u8, UPDATE), .user_id = 1 });
+    try testing.expect(waitAtLeast(&ctx.output_q, Queue(types.ApiCall).len, 1, 4_000));
+    const action = ctx.output_q.pop();
+    defer types.freeApiCall(action, testing.allocator);
+    try testing.expect(bodyHas(action.payload.json, "\"text\":\"v2\""));
+}
+
+/// An engine and a rules slot on `rules.lua` in a temp dir, for driving
+/// maybeReloadRules() without a worker thread.
+const ReloadFixture = struct {
+    tmp: testing.TmpDir,
+    db: state_store.StateStore,
+    api_ctx: lua_api.ApiCtx,
+    engine: lua_engine.LuaEngine,
+    slot: rules_snapshot.RulesSlot,
+    metrics: metrics_mod.Metrics,
+
+    fn init(self: *ReloadFixture) !void {
+        self.tmp = testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.db = try state_store.StateStore.open(testing.allocator, ":memory:");
+        errdefer self.db.close();
+        self.api_ctx = .{ .db = &self.db, .allocator = testing.allocator, .io = testing.io, .max_file_bytes = 1024, .json_max_bytes = 1024 };
+        self.engine = try lua_engine.LuaEngine.init(testing.allocator, &self.api_ctx);
+        errdefer self.engine.deinit();
+        var buf: [std.fs.max_path_bytes + 16]u8 = undefined;
+        self.slot = try rules_snapshot.RulesSlot.init(testing.allocator, testing.io, try tmpDbPath(&self.tmp, "rules.lua", &buf));
+        self.metrics = .{};
+    }
+
+    fn deinit(self: *ReloadFixture) void {
+        self.slot.deinit();
+        self.engine.deinit();
+        self.db.close();
+        self.tmp.cleanup();
+    }
+
+    /// Write `src` as the rules file and publish it.
+    fn publish(self: *ReloadFixture, src: []const u8) !void {
+        try self.tmp.dir.writeFile(testing.io, .{ .sub_path = "rules.lua", .data = src });
+        try testing.expect(self.slot.refresh() != null);
+    }
+
+    fn reload(self: *ReloadFixture, loaded: *LoadedRules) void {
+        maybeReloadRules(&self.engine, 0, &self.slot, &self.metrics, loaded);
+    }
+};
+
+test "maybeReloadRules: running follows the last good load across failures" {
+    var f: ReloadFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var loaded: LoadedRules = .{};
+
+    try f.publish("function on_message() return 1 end\n");
+    f.reload(&loaded);
+    try testing.expectEqual(@as(u64, 1), loaded.running.?.version);
+
+    try f.publish("function on_message( -- broken 2\n");
+    f.reload(&loaded);
+    try f.publish("function on_message( -- broken 3\n");
+    f.reload(&loaded);
+    try testing.expectEqual(@as(u64, 3), loaded.seen);
+    try testing.expectEqual(@as(u64, 1), loaded.running.?.version);
+    try f.engine.loadString("assert(on_message() == 1)");
+
+    const good = "function on_message() return 4 end\n";
+    try f.publish(good);
+    f.reload(&loaded);
+    try testing.expectEqual(@as(u64, 4), loaded.running.?.version);
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(good, &hash, .{});
+    try testing.expectEqualSlices(u8, &hash, &loaded.running.?.hash);
+
+    // Nothing new published: the call does nothing.
+    f.reload(&loaded);
+    try testing.expectEqual(@as(u64, 4), loaded.seen);
+    try testing.expectEqual(@as(u64, 2), f.metrics.rules_reloads[@backingInt(metrics_mod.ReloadOutcome.ok)].load(.monotonic));
+    try testing.expectEqual(@as(u64, 2), f.metrics.rules_reloads[@backingInt(metrics_mod.ReloadOutcome.failed)].load(.monotonic));
+}
+
+test "maybeReloadRules: an empty slot, then a readable file, loads as a reload" {
+    var f: ReloadFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var loaded: LoadedRules = .{};
+
+    try testing.expect(f.slot.refresh() == null); // no file yet
+    f.reload(&loaded);
+    try testing.expect(loaded.running == null);
+
+    try f.publish("function on_message() return 1 end\n");
+    f.reload(&loaded);
+    try testing.expectEqual(@as(u64, 1), loaded.running.?.version);
+    try f.engine.loadString("assert(on_message() == 1)");
 }
